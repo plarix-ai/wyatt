@@ -366,10 +366,14 @@ impl Masker {
                 from = m.end();
                 let word = m.as_str().to_lowercase();
                 let private = form == Form::Table && self.cells.contains(&word) && !seen.command.contains(&word);
-                let shown = seen.command.contains(&word)
-                    || self.columns.contains(&word)
-                    || seen.text.contains(&word)
-                    || PROGRAM.contains(word.as_str());
+                // Single characters spell anything, one per line, so naming
+                // them in the command does not make them known.
+                let read = seen.text.contains(&word) || PROGRAM.contains(word.as_str());
+                let shown = if word.chars().nth(1).is_none() {
+                    form == Form::Text && read
+                } else {
+                    read || seen.command.contains(&word) || self.columns.contains(&word)
+                };
                 if shown && !private {
                     out.push_str(m.as_str());
                 } else {
