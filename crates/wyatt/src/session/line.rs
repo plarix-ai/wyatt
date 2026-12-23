@@ -264,21 +264,21 @@ fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-fn pipe(from: impl Read + Send + 'static, to_stderr: bool, dlp: Arc<Dlp>, done: mpsc::Sender<()>) {
+/// What a line of output becomes before anyone reads it. `None` leaves it as it
+/// is, also when it is not text.
+pub type Clean = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn pipe(from: impl Read + Send + 'static, to_stderr: bool, clean: Clean, done: mpsc::Sender<()>) {
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
         let mut line = Vec::new();
         while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let text = String::from_utf8_lossy(&line);
-            // Bytes that are not text pass as they are unless a secret is in them.
-            let clean = match dlp.redact_str(&text, &mut Findings::new()) {
-                Cow::Borrowed(_) => Cow::Borrowed(line.as_slice()),
-                Cow::Owned(redacted) => Cow::Owned(redacted.into_bytes()),
-            };
+            let cleaned = clean(&String::from_utf8_lossy(&line)).map(String::into_bytes);
+            let clean = cleaned.as_deref().unwrap_or(&line);
             let written = if to_stderr {
-                io::stderr().write_all(&clean)
+                io::stderr().write_all(clean)
             } else {
-                io::stdout().write_all(&clean).and_then(|()| io::stdout().flush())
+                io::stdout().write_all(clean).and_then(|()| io::stdout().flush())
             };
             if written.is_err() {
                 break;
@@ -332,16 +332,28 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
         anyhow::bail!("not a `wyatt exec` command");
     }
     command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
+    let redactor = plain.with_values(values);
+    run_cleaned(
+        &command,
+        Arc::new(move |line| match redactor.redact_str(line, &mut Findings::new()) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(redacted) => Some(redacted),
+        }),
+    )
+}
+
+/// Runs `command` with `clean` between it and whoever reads its output, and
+/// returns its exit code.
+pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("starting the sandbox")?;
-    let redactor = Arc::new(plain.with_values(values.clone()));
     let (done, finished) = mpsc::channel();
-    pipe(child.stdout.take().context("stdout")?, false, redactor.clone(), done.clone());
-    pipe(child.stderr.take().context("stderr")?, true, redactor, done);
+    pipe(child.stdout.take().context("stdout")?, false, clean.clone(), done.clone());
+    pipe(child.stderr.take().context("stderr")?, true, clean, done);
     let status = child.wait()?;
     // A process left running keeps the pipes open; do not wait for it.
     for _ in 0..2 {

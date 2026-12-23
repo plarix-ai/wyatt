@@ -1,0 +1,574 @@
+//! Labels such as `[[NAME_3]]` that stand in for private values.
+//!
+//! The [`Vault`] remembers which label stands for which value. A [`Masker`]
+//! knows what the private files of a project hold and puts labels into text.
+//! Masking never guesses which files are private: a person names them.
+//!
+//! What stays visible on purpose: column names, JSON keys, punctuation, and the
+//! wording of a private text.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The kind of a value a command worked out, such as a sum.
+pub const RESULT: &str = "RESULT";
+/// Shorter values are ordinary text outside a command that reads private files.
+const MIN_OUTSIDE: usize = 6;
+const MIN_IN_TEXT: usize = 4;
+const MIN_NAME_PART: usize = 3;
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("a fixed pattern")
+}
+
+static LABEL: LazyLock<Regex> = LazyLock::new(|| re(r"\[\[([A-Z][A-Z0-9_]*_[0-9]+)\]\]"));
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"\d+(?:[.,]\d+)*|[\p{L}\p{M}\p{N}_]+"));
+/// Values with a shape of their own. Only used in a private text.
+static SHAPES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    vec![
+        ("EMAIL", re(r"[\p{L}0-9._%+-]+@[\p{L}0-9-]+(?:\.[\p{L}0-9-]+)+")),
+        ("IBAN", re(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b")),
+        ("PHONE", re(r"(?:\+|\b0)\d(?:[ ()/.-]*\d){6,}\b")),
+        ("NUMBER", re(r"\b\d(?:[ -]?\d){7,}\b")),
+    ]
+});
+static NAME_COLUMN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)name|person|customer|client|patient|contact|employee|owner|author|kunde|isim|m[uü][sş]teri|nom\b")
+});
+
+/// Words of interpreters and shells, so that an error message stays readable.
+const PROGRAM_WORDS: &str = "traceback most recent call last file line in module error warning exception none true false nan \
+    null keyerror valueerror typeerror indexerror nameerror attributeerror filenotfounderror permissionerror syntaxerror \
+    importerror modulenotfounderror zerodivisionerror unicodedecodeerror assertionerror oserror runtimeerror \
+    invalid syntax no such or directory cannot access permission denied command not found is a an the of to for from at \
+    on with and by bash sh python python3 awk sed grep cat usage unexpected end near token expected got object has \
+    attribute defined key index out range division zero list dict str int float bool tuple set could convert string \
+    unterminated literal import read only system stdin stdout stderr exit code status rows columns total";
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct Stored {
+    /// Label to value, without the brackets.
+    labels: BTreeMap<String, String>,
+    /// Values a person named with `wyatt private add`.
+    #[serde(default)]
+    added: BTreeSet<String>,
+}
+
+/// Which label stands for which value, in one project.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "Stored", into = "Stored")]
+pub struct Vault {
+    stored: Stored,
+    by_value: HashMap<String, String>,
+    last: HashMap<String, u32>,
+}
+
+impl From<Stored> for Vault {
+    fn from(stored: Stored) -> Vault {
+        let mut vault = Vault { stored, ..Vault::default() };
+        for (label, value) in &vault.stored.labels {
+            vault.by_value.insert(value.clone(), label.clone());
+            if let Some((kind, n)) = label.rsplit_once('_') {
+                let last = vault.last.entry(kind.into()).or_default();
+                *last = (*last).max(n.parse().unwrap_or(0));
+            }
+        }
+        vault
+    }
+}
+
+impl From<Vault> for Stored {
+    fn from(vault: Vault) -> Stored {
+        vault.stored
+    }
+}
+
+impl Vault {
+    /// The label of `value`, made now if it has none. Labels are counters: a
+    /// hash of a short value could be guessed.
+    pub fn label(&mut self, kind: &str, value: &str) -> String {
+        if let Some(label) = self.by_value.get(value) {
+            return format!("[[{label}]]");
+        }
+        let kind = kind_name(kind);
+        let n = self.last.entry(kind.clone()).or_default();
+        *n += 1;
+        let label = format!("{kind}_{n}");
+        self.by_value.insert(value.into(), label.clone());
+        self.stored.labels.insert(label.clone(), value.into());
+        format!("[[{label}]]")
+    }
+
+    /// Makes `value` private everywhere, whatever file it is in.
+    pub fn add(&mut self, kind: &str, value: &str) -> String {
+        self.stored.added.insert(value.into());
+        self.label(kind, value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stored.labels.is_empty()
+    }
+
+    /// Whether `text` holds a label of this vault.
+    pub fn holds_label(&self, text: &str) -> bool {
+        LABEL.captures_iter(text).any(|c| self.stored.labels.contains_key(&c[1]))
+    }
+
+    /// Puts the values back. `write` says how a value is written at that place;
+    /// a label it returns `None` for stays.
+    pub fn reveal<'a>(&self, text: &'a str, write: impl Fn(&str) -> Option<String>) -> Cow<'a, str> {
+        LABEL.replace_all(text, |c: &Captures| {
+            self.stored.labels.get(&c[1]).and_then(|v| write(v)).unwrap_or_else(|| c[0].to_string())
+        })
+    }
+}
+
+/// `Kunden-Name` becomes `KUNDEN_NAME`.
+fn kind_name(column: &str) -> String {
+    let mut out = String::new();
+    for c in column.chars().take(24) {
+        match c.to_ascii_uppercase() {
+            c if c.is_ascii_uppercase() || (c.is_ascii_digit() && !out.is_empty()) => out.push(c),
+            _ if !out.is_empty() && !out.ends_with('_') => out.push('_'),
+            _ => {}
+        }
+    }
+    let out = out.trim_end_matches('_');
+    if out.is_empty() { "VALUE".into() } else { out.into() }
+}
+
+/// For [`Vault::reveal`]: the value as it is.
+pub fn as_is(value: &str) -> Option<String> {
+    Some(value.into())
+}
+
+/// For [`Vault::reveal`] in a shell command. A value such as `$(rm -rf .)` came
+/// from outside and would run, so only plain ones are put in.
+pub fn in_shell(value: &str) -> Option<String> {
+    let plain = |c: char| c.is_alphanumeric() || " @._+-".contains(c);
+    (value.starts_with(char::is_alphanumeric) && value.chars().all(plain)).then(|| value.into())
+}
+
+/// For [`Vault::reveal`] inside a JSON string.
+pub fn in_json(value: &str) -> Option<String> {
+    let quoted = Value::from(value).to_string();
+    Some(quoted[1..quoted.len() - 1].into())
+}
+
+/// How a private file is read, by its name. Unknown means a table, because
+/// there every word of the output is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// Wording stays visible; names and numbers with a known shape do not.
+    Text,
+    /// Every cell is private.
+    Table,
+}
+
+impl Form {
+    pub fn of(file_name: &str) -> Form {
+        const TEXT: &[&str] = &["txt", "md", "log", "eml", "html", "htm", "rst", "tex", "srt", "vtt"];
+        match file_name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => {
+                if TEXT.iter().any(|t| ext.eq_ignore_ascii_case(t)) {
+                    Form::Text
+                } else {
+                    Form::Table
+                }
+            }
+            _ => Form::Text,
+        }
+    }
+}
+
+/// What the private tables of a project hold.
+#[derive(Debug, Default)]
+pub struct Cells {
+    /// Value to column.
+    values: BTreeMap<String, String>,
+    columns: HashSet<String>,
+}
+
+impl Cells {
+    /// Reads a `.csv`, `.tsv`, `.json` or `.jsonl` table. Of any other format
+    /// nothing is known, so all its output is hidden.
+    pub fn read(&mut self, file_name: &str, text: &str) {
+        let ext = file_name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+        match ext.as_str() {
+            "csv" | "tsv" => self.csv(text),
+            "json" => {
+                if let Ok(v) = serde_json::from_str::<Value>(text) {
+                    self.json("VALUE", &v);
+                }
+            }
+            "jsonl" | "ndjson" => {
+                for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+                    self.json("VALUE", &v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cell(&mut self, column: &str, value: &str) {
+        let value = value.trim();
+        if value.contains(char::is_alphanumeric) && !self.values.contains_key(value) {
+            self.values.insert(value.into(), column.into());
+        }
+    }
+
+    fn csv(&mut self, text: &str) {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let first = text.lines().next().unwrap_or_default();
+        let delimiter =
+            b",;\t|".iter().copied().max_by_key(|d| first.bytes().filter(|b| b == d).count()).unwrap_or(b',');
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(text.as_bytes());
+        let mut rows = reader.records().filter_map(Result::ok);
+        let Some(top) = rows.next() else { return };
+        // A first row with a number or an address in it is data, not a header.
+        let header = !top.iter().any(|c| c.contains('@') || c.trim().starts_with(|c: char| c.is_ascii_digit()));
+        let columns: Vec<String> =
+            (0..top.len()).map(|i| if header { top[i].trim().into() } else { format!("COL{}", i + 1) }).collect();
+        if header {
+            self.columns.extend(columns.iter().flat_map(|c| words(c)));
+        }
+        let data = (!header).then_some(top).into_iter().chain(rows);
+        for row in data {
+            for (i, cell) in row.iter().enumerate() {
+                self.cell(columns.get(i).map_or("VALUE", String::as_str), cell);
+            }
+        }
+    }
+
+    fn json(&mut self, key: &str, v: &Value) {
+        match v {
+            Value::String(s) => self.cell(key, s),
+            Value::Number(n) => self.cell(key, &n.to_string()),
+            Value::Array(a) => a.iter().for_each(|v| self.json(key, v)),
+            Value::Object(o) => {
+                for (k, v) in o {
+                    self.columns.extend(words(k));
+                    self.json(k, v);
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
+}
+
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    TOKEN.find_iter(text).map(|m| m.as_str().to_lowercase())
+}
+
+/// Whether nothing that belongs to the same word touches `text[start..end]`.
+fn stands_alone(text: &str, start: usize, end: usize) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let inside = |edge: Option<char>, next: Option<char>| edge.is_some_and(word) && next.is_some_and(word);
+    !inside(text[start..end].chars().next(), text[..start].chars().next_back())
+        && !inside(text[start..end].chars().next_back(), text[end..].chars().next())
+}
+
+/// Finds the private values of a project in text.
+#[derive(Debug)]
+pub struct Masker {
+    finder: AhoCorasick,
+    /// Column and shortest use of each pattern of `finder`.
+    known: Vec<(String, Reach)>,
+    cells: HashSet<String>,
+    columns: HashSet<String>,
+}
+
+/// Where a known value is looked for. Each place includes the ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Everywhere,
+    PrivateText,
+    PrivateTable,
+}
+
+impl Masker {
+    pub fn new(cells: &Cells, vault: &Vault) -> Masker {
+        let mut found: BTreeMap<String, (String, Reach)> = BTreeMap::new();
+        let mut put = |value: &str, kind: &str, reach: Reach| {
+            let slot = found.entry(value.to_lowercase()).or_insert_with(|| (kind.into(), reach));
+            slot.1 = slot.1.min(reach);
+        };
+        for (value, column) in &cells.values {
+            put(value, column, reach(value));
+            if NAME_COLUMN.is_match(column) {
+                for part in value.split(|c: char| !c.is_alphanumeric()) {
+                    if part.chars().count() >= MIN_NAME_PART && part.chars().all(char::is_alphabetic) {
+                        put(part, column, Reach::PrivateText);
+                    }
+                }
+            }
+        }
+        for (label, value) in &vault.stored.labels {
+            let kind = label.rsplit_once('_').map_or(RESULT, |l| l.0);
+            let added = vault.stored.added.contains(value);
+            put(value, kind, if added { Reach::Everywhere } else { reach(value) });
+        }
+        let finder = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .ascii_case_insensitive(true)
+            .build(found.keys())
+            .expect("a list that fits in memory");
+        Masker {
+            finder,
+            known: found.into_values().collect(),
+            cells: cells.values.keys().flat_map(|v| words(v)).collect(),
+            columns: cells.columns.clone(),
+        }
+    }
+
+    /// Text from anywhere: labels whole private values that cannot be ordinary
+    /// words, such as a full name or an address.
+    pub fn mask<'a>(&self, vault: &mut Vault, text: &'a str) -> Cow<'a, str> {
+        self.replace(vault, text, Reach::Everywhere)
+    }
+
+    /// The output of a command that could read private files. `seen` is all the
+    /// model already knows: the command, scripts it runs, file names. Any other
+    /// word or number becomes a label, so a value that was split, reversed or
+    /// encoded is hidden too.
+    pub fn mask_output(&self, vault: &mut Vault, text: &str, form: Form, seen: &Seen) -> String {
+        let known = match form {
+            Form::Text => self.text(vault, text),
+            Form::Table => self.replace(vault, text, Reach::PrivateTable).into_owned(),
+        };
+        outside_labels(vault, &known, |vault, part, out| {
+            let mut from = 0;
+            for m in TOKEN.find_iter(part) {
+                out.push_str(&part[from..m.start()]);
+                from = m.end();
+                let word = m.as_str().to_lowercase();
+                let private = form == Form::Table && self.cells.contains(&word) && !seen.command.contains(&word);
+                let shown = seen.command.contains(&word)
+                    || self.columns.contains(&word)
+                    || seen.text.contains(&word)
+                    || PROGRAM.contains(word.as_str());
+                if shown && !private {
+                    out.push_str(m.as_str());
+                } else {
+                    out.push_str(&vault.label(RESULT, m.as_str()));
+                }
+            }
+            out.push_str(&part[from..]);
+        })
+    }
+
+    /// The wording of a private text with every known and shaped value labeled.
+    pub fn text(&self, vault: &mut Vault, text: &str) -> String {
+        let mut out = self.replace(vault, text, Reach::PrivateText).into_owned();
+        for (kind, shape) in SHAPES.iter() {
+            out = outside_labels(vault, &out, |vault, part, out| {
+                out.push_str(&shape.replace_all(part, |c: &Captures| vault.label(kind, &c[0])));
+            });
+        }
+        out
+    }
+
+    fn replace<'a>(&self, vault: &mut Vault, text: &'a str, place: Reach) -> Cow<'a, str> {
+        let hit = |m: &aho_corasick::Match| {
+            self.known[m.pattern().as_usize()].1 <= place && stands_alone(text, m.start(), m.end())
+        };
+        if !self.finder.find_iter(text).any(|m| hit(&m)) {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(outside_labels(vault, text, |vault, part, out| {
+            let mut from = 0;
+            for m in self.finder.find_iter(part) {
+                let (kind, reach) = &self.known[m.pattern().as_usize()];
+                if *reach > place || !stands_alone(part, m.start(), m.end()) {
+                    continue;
+                }
+                out.push_str(&part[from..m.start()]);
+                // The text as it is here, so that it comes back exactly.
+                out.push_str(&vault.label(kind, &part[m.start()..m.end()]));
+                from = m.end();
+            }
+            out.push_str(&part[from..]);
+        }))
+    }
+}
+
+/// A value of several words or with a digit or `@` in it is no ordinary word.
+fn reach(value: &str) -> Reach {
+    let chars = value.chars().count();
+    let telling = value.contains(|c: char| c.is_whitespace() || c.is_ascii_digit() || c == '@');
+    match chars {
+        MIN_OUTSIDE.. if telling => Reach::Everywhere,
+        MIN_IN_TEXT.. => Reach::PrivateText,
+        _ => Reach::PrivateTable,
+    }
+}
+
+/// Runs `change` on the parts of `text` between the labels of this vault.
+fn outside_labels(vault: &mut Vault, text: &str, mut change: impl FnMut(&mut Vault, &str, &mut String)) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for c in LABEL.captures_iter(text) {
+        if !vault.stored.labels.contains_key(&c[1]) {
+            continue;
+        }
+        let label = c.get(0).expect("the whole match");
+        change(vault, &text[from..label.start()], &mut out);
+        out.push_str(label.as_str());
+        from = label.end();
+    }
+    change(vault, &text[from..], &mut out);
+    out
+}
+
+static PROGRAM: LazyLock<HashSet<&str>> = LazyLock::new(|| PROGRAM_WORDS.split_whitespace().collect());
+
+/// The words the model already knows when it reads a command's output.
+#[derive(Debug, Default)]
+pub struct Seen {
+    command: HashSet<String>,
+    text: HashSet<String>,
+}
+
+impl Seen {
+    /// The command line, as the model wrote it.
+    pub fn command(&mut self, text: &str) {
+        self.command.extend(words(text));
+    }
+
+    /// Anything else the model may read: a script it runs, a path, or a private
+    /// text after [`Masker::text`].
+    pub fn text(&mut self, text: &str) {
+        self.text.extend(words(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TABLE: &str = "id,name,email,iban,balance,note\n\
+        1,Marta Vexley,marta.vexley@example.com,DE89370400440532013000,1840.50,line\n\
+        2,Oren Talbrook,oren@example.com,DE12500105170648489890,92.10,paid\n\
+        3,$(touch pwned),x'; rm -rf .@example.com,DE75512108001245126199,27310.00,paid\n";
+
+    fn setup() -> (Masker, Vault) {
+        let mut cells = Cells::default();
+        cells.read("customers.csv", TABLE);
+        let vault = Vault::default();
+        (Masker::new(&cells, &vault), vault)
+    }
+
+    fn strict(command: &str, output: &str) -> (String, Vault) {
+        let (m, mut v) = setup();
+        let mut seen = Seen::default();
+        seen.command(command);
+        let out = m.mask_output(&mut v, output, Form::Table, &seen);
+        (out, v)
+    }
+
+    #[test]
+    fn a_table_shows_its_columns_and_nothing_else() {
+        let (out, v) = strict("cat customers.csv", TABLE);
+        assert!(
+            out.starts_with(
+                "id,name,email,iban,balance,note\n[[ID_1]],[[NAME_1]],[[EMAIL_1]],[[IBAN_1]],[[BALANCE_1]],[[NOTE_1]]\n"
+            ),
+            "{out}"
+        );
+        for cell in TABLE.lines().skip(1).flat_map(|l| l.split(',')).filter(|c| c.len() > 1) {
+            assert!(!out.contains(cell), "{cell} in {out}");
+        }
+        assert_eq!(v.reveal(&out, as_is), TABLE);
+    }
+
+    #[test]
+    fn a_value_cannot_be_smuggled_out_in_another_form() {
+        for leak in
+            ["M a r t a", "yelxeV", "4d61727461", "TWFydGEgVmV4bGV5", "marta-vexley", "MARTA", "1840", "3", "Mar\nta"]
+        {
+            let (out, _) = strict("python3 -c '...'", leak);
+            let left: String = LABEL.replace_all(&out, "").chars().filter(|c| c.is_alphanumeric()).collect();
+            // Only the English word "a" is a program word.
+            assert!(left.chars().all(|c| c == 'a'), "{leak} gave {out}");
+        }
+    }
+
+    #[test]
+    fn output_the_model_wrote_itself_stays_readable() {
+        let (out, _) = strict("python3 -c 'print(\"highest balance\", x)'", "highest balance 27310.00");
+        assert_eq!(out, "highest balance [[BALANCE_1]]");
+        let (out, _) = strict("x", "Traceback (most recent call last):\nKeyError");
+        assert_eq!(out, "Traceback (most recent call last):\nKeyError");
+        // A cell wins over a program word.
+        assert_eq!(strict("x", "line").0, "[[NOTE_1]]");
+    }
+
+    #[test]
+    fn a_text_keeps_its_wording() {
+        let (m, mut v) = setup();
+        let letter = "Dear Ms Vexley, MARTA VEXLEY owes 92.10. Write to kim@corp.example or +49 170 1234567.";
+        let out = m.text(&mut v, letter);
+        assert_eq!(out, "Dear Ms [[NAME_1]], [[NAME_2]] owes [[BALANCE_1]]. Write to [[EMAIL_1]] or [[PHONE_1]].");
+        assert_eq!(v.reveal(&out, as_is), letter);
+        let mut seen = Seen::default();
+        seen.text(&out);
+        assert_eq!(m.mask_output(&mut v, letter, Form::Text, &seen), out);
+        assert_eq!(m.mask_output(&mut v, "yelxeV", Form::Text, &seen), "[[RESULT_1]]");
+    }
+
+    #[test]
+    fn ordinary_words_stay_outside_private_files() {
+        let (m, mut v) = setup();
+        let code = "if note == 'paid': balance = 92.10 # Marta";
+        assert_eq!(m.mask(&mut v, code), code);
+        assert_eq!(m.mask(&mut v, "cc Marta Vexley"), "cc [[NAME_1]]");
+        assert_eq!(m.mask(&mut v, "Marta Vexleyson"), "Marta Vexleyson");
+        v.add("NAME", "Bo");
+        let m = Masker::new(&Cells::default(), &v);
+        assert_eq!(m.mask(&mut v, "Bo and Bob"), "[[NAME_2]] and Bob");
+    }
+
+    #[test]
+    fn hostile_values_do_not_reach_a_shell() {
+        let (m, mut v) = setup();
+        let out = m.mask(&mut v, "$(touch pwned)").into_owned();
+        assert_eq!(v.reveal(&out, in_shell), out);
+        assert_eq!(v.reveal(&out, as_is), "$(touch pwned)");
+        for bad in ["-rf", "a;b", "a'b", "a\"b", "a`b", "a\nb", "a$b", "a|b", "a/b", "a*b", ""] {
+            assert!(in_shell(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(in_json("a\"b\n").unwrap(), "a\\\"b\\n");
+    }
+
+    #[test]
+    fn a_vault_survives_being_saved() {
+        let mut v = Vault::default();
+        let a = v.label("Kunden-Name", "Ada");
+        assert_eq!(a, "[[KUNDEN_NAME_1]]");
+        let mut w: Vault = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(w.label("other", "Ada"), a);
+        assert_eq!(w.label("Kunden-Name", "Eve"), "[[KUNDEN_NAME_2]]");
+        assert!(w.holds_label("x [[KUNDEN_NAME_1]]") && !w.holds_label("[[LINK_1]]"));
+        assert_eq!(w.reveal("[[LINK_1]]", as_is), "[[LINK_1]]");
+    }
+
+    #[test]
+    fn a_table_without_a_header_shows_nothing() {
+        let mut c = Cells::default();
+        c.read("x.csv", "Ada Lovelace;1815;ada@example.com\n");
+        assert!(c.columns.is_empty() && c.values.contains_key("Ada Lovelace"));
+        assert_eq!(Form::of("x.xlsx"), Form::Table);
+        assert_eq!(Form::of("NOTES"), Form::Text);
+        assert_eq!(Form::of(".hidden"), Form::Text);
+    }
+}
