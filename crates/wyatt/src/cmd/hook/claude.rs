@@ -114,6 +114,9 @@ fn answer(input: &Input, reply: Reply) -> Option<Value> {
             if let Some(new) = reply.input {
                 out.insert("updatedInput".into(), new);
             }
+            if let Some(n) = reply.note {
+                out.insert("additionalContext".into(), n.into());
+            }
         }
         // Only a successful call's output can be replaced.
         "PostToolUse" | "PostToolUseFailure" => {

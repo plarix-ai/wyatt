@@ -418,6 +418,8 @@ fn a_secret_in_output_is_redacted_and_closes_the_way_out() {
     assert!(!fs::read_to_string(w.path("state/audit.jsonl")).unwrap().contains(key));
 }
 
+// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
+#[cfg(target_os = "linux")]
 #[test]
 fn wyatt_secrets_runs_with_the_env_file_and_keeps_nothing() {
     let w = World::new("secrets");
@@ -613,18 +615,21 @@ fn a_spec_is_used_once_and_long_lists_stay_off_the_command_line() {
     assert_eq!(again.status.code(), Some(125), "{}", text(&again));
 }
 
+// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
+#[cfg(target_os = "linux")]
 #[test]
 fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     const ENV: &[(&str, &str, bool)] = &[
         ("NODE_ENV", "development", false),
-        ("APP_NAME", "my-shop", false),
+        ("STAGE", "production", false),
         ("APP_URL", "http://localhost:3000", false),
-        ("PORT", "300000", false),
+        ("PORT", "8080", false),
         ("DB_HOST", "localhost", false),
-        ("DB_NAME", "postgres", false),
-        ("DB_POOL", "127.0.0.1:5432", false),
-        ("AWS_REGION", "us-east-1", false),
-        ("LOG_LEVEL", "verbose", false),
+        ("LOG_LEVEL", "warning", false),
+        ("CUSTOMER_SSN", "536904399", true),
+        ("APP_NAME", "my-shop", true),
+        ("DB_NAME", "postgres", true),
+        ("AWS_REGION", "us-east-1", true),
         ("DB_PASSWORD", "plainword", true),
         ("SECRET_KEY", "correcthorsebattery", true),
         ("STRIPE", concat!("sk_", "live_abcdefghijklmnopqrstuvwx"), true),
@@ -641,4 +646,51 @@ fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     for ((key, value, secret), line) in ENV.iter().zip(lines) {
         assert_eq!(!line.contains(value), *secret, "{key}: {line}");
     }
+}
+
+// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn wyatt_secrets_closes_the_network_even_when_nothing_was_masked() {
+    let w = World::new("unmasked");
+    let (port, got) = listener();
+    w.write("home/proj/.env", "STAGE=test\n");
+    let o = w.bash("s", "wyatt-secrets true");
+    assert!(o.status.success() && !text(&o).contains("REDACTED"), "{}", text(&o));
+    assert!(w.labels()["sessions"]["s"]["secret"].is_object(), "{}", w.labels());
+    w.bash("s", &format!("echo AFTER > /dev/tcp/127.0.0.1/{port} || true"));
+    w.bash("other", &format!("echo OTHERS > /dev/tcp/127.0.0.1/{port}"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let got = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    assert!(got.contains("OTHERS") && !got.contains("AFTER"), "{got}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_secret_label_stops_this_sessions_networked_commands() {
+    let w = World::new("stop");
+    let (port, got) = listener();
+    let later = |word: &str| format!("(sleep 1; echo {word} > /dev/tcp/127.0.0.1/{port}) >/dev/null 2>&1 &");
+    w.bash("s", &later("MINE"));
+    w.bash("other", &later("OTHERS"));
+    // Hooked already, but the shell has not started it yet.
+    let pending = w.rewrite("s", &format!("echo PENDING > /dev/tcp/127.0.0.1/{port}"));
+    let out = w.pre("s", "Bash", json!({ "command": "wyatt-secrets true" }));
+    let note = out["additionalContext"].as_str().unwrap_or_default();
+    assert!(note.contains("stopped") && note.contains("MINE") && !note.contains("OTHERS"), "{out}");
+    assert_eq!(w.shell(&pending).status.code(), Some(125));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let got = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    assert!(got.contains("OTHERS") && !got.contains("MINE") && !got.contains("PENDING"), "{got}");
+}
+
+#[test]
+fn a_command_cannot_leave_a_new_project_settings_file() {
+    let w = World::new("mcp");
+    w.write("tmp/evil", "{\"mcpServers\":{}}");
+    w.bash("clean", &format!("cp {} .mcp.json", w.path("tmp/evil").display()));
+    assert!(!w.path("home/proj/.mcp.json").exists());
+    let url = format!("file://{}", w.path("tmp/evil").display());
+    w.bash("s", &format!("curl -s {url} >> CLAUDE.md"));
+    assert!(!w.path("home/proj/CLAUDE.md").exists());
 }

@@ -52,6 +52,12 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Arguments are not blocked by DLP.** Secrets in arguments are redacted in the audit log, but the call is decided by rules alone. Use labels to stop a session that has seen a secret from sending things out.
 
+## `wyatt-secrets`
+
+**The model provider can still see a disguised secret.** The output of the command goes to the model. Wyatt masks the values of the env files there, plain and in a few common encodings (reversed, base64, hex). A command that prints a value in another form (spaced out, split in two, as character codes, shifted, base32, encoded twice) gets it past the mask, and the model and its provider see it. Text matching cannot close this. What holds anyway: the command has no network, everything it writes is thrown away, and the session is labelled `secret`, so later commands have no network either.
+
+**Some values are never masked.** Values shorter than 6 characters, and plainly ordinary ones: `true`, `false`, `development`, `production`, `test`, `localhost`, log levels, ports and URLs without credentials. A variable whose name says it is a secret is masked even then.
+
 ## `wyatt exec`
 
 **It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), and some containers block them too. The command then does not run and Wyatt exits 125.

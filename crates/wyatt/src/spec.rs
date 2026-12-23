@@ -75,6 +75,15 @@ pub fn save(state: &Path, spec: &Spec, keep_env: &[String]) -> io::Result<String
     Ok(id)
 }
 
+/// Takes back a spec no command has read yet. False if there is none.
+pub fn remove(state: &Path, id: &str) -> io::Result<bool> {
+    match fs::remove_file(file(state, id)?) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Reads a spec and removes it: each one is for one command.
 pub fn take(state: &Path, id: &str) -> io::Result<(Spec, Vec<String>)> {
     let path = file(state, id)?;

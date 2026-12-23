@@ -98,8 +98,15 @@ impl Turn {
         Ok(outermost(out))
     }
 
-    /// The shell line that runs the command inside `wyatt exec`.
-    pub(super) fn wrap(&self, command: &str, run: &Run, config: &Config, secrets: &Secrets) -> anyhow::Result<String> {
+    /// The shell line that runs the command inside `wyatt exec`, and the id of
+    /// its spec if it gets the network.
+    pub(super) fn wrap(
+        &self,
+        command: &str,
+        run: &Run,
+        config: &Config,
+        secrets: &Secrets,
+    ) -> anyhow::Result<(String, Option<String>)> {
         let exe = std::env::current_exe()?;
         let writable = self.writable(config)?;
         let mut hide = outermost(secrets.hide.clone());
@@ -124,11 +131,12 @@ impl Turn {
         let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
-        args.extend([self.state_dir.clone().into(), "--spec".into(), id.into()]);
+        args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
+        let networked = net.then_some(id);
         if *run == Run::Brokered {
             // Exec takes the line as one word and checks it again inside.
             args.extend(["--brokered".into(), "--".into(), command.into()]);
-            return Ok(shell_line(&args));
+            return Ok((shell_line(&args), networked));
         }
         args.push("--".into());
         let inner = match run {
@@ -146,7 +154,7 @@ impl Turn {
             outer.append(&mut args);
             args = outer;
         }
-        Ok(carry_directory(&shell_line(&args), &self.state_dir.join("tmp")))
+        Ok((carry_directory(&shell_line(&args), &self.state_dir.join("tmp")), networked))
     }
 }
 
@@ -208,23 +216,35 @@ fn carry_directory(line: &str, dir: &Path) -> String {
     )
 }
 
-/// Whether a value is plainly a setting: a word, a number, a host name or an
-/// address without credentials. Anything else may be a secret.
-fn is_setting(value: &str) -> bool {
-    let only = |extra: &str| value.chars().all(|c| c.is_ascii_lowercase() || extra.contains(c));
-    let word = value.chars().all(|c| c.is_ascii_alphabetic() || "-_.".contains(c));
-    let mixed_case = value.chars().any(|c| c.is_ascii_uppercase()) && value.chars().any(|c| c.is_ascii_lowercase());
-    let address = value
+/// Words that are settings in any project. A short fixed list: whatever else an
+/// env file holds may be a secret, however ordinary it looks.
+const PLAIN: &[&str] = &[
+    "true",
+    "false",
+    "development",
+    "production",
+    "test",
+    "localhost",
+    "127.0.0.1",
+    "trace",
+    "debug",
+    "info",
+    "warn",
+    "warning",
+    "error",
+    "fatal",
+];
+
+/// Whether a value is one of those, a port, or a URL without credentials.
+fn is_plain(value: &str) -> bool {
+    let url = value
         .split_once("://")
         .is_some_and(|(_, rest)| !rest.contains(['@', '?']) && rest.split('/').skip(1).all(|part| part.len() < 16));
-    address
-        || value.chars().all(|c| c.is_ascii_digit() || c == '.')
-        || (word && !(mixed_case && value.len() >= 16))
-        || (value.len() < 16 && only("0123456789-_.:/"))
+    url || value.parse::<u16>().is_ok() || PLAIN.iter().any(|p| value.eq_ignore_ascii_case(p))
 }
 
-/// The values of the env files that must not show in output. Ordinary settings
-/// such as `development` stay readable.
+/// The values of the env files that must not show in output. Secret names are
+/// masked whatever they hold.
 fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     for file in files {
@@ -236,7 +256,7 @@ fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
             let value = value.trim().trim_matches(['"', '\'']);
             let mut known = Findings::new();
             dlp.redact_str(value, &mut known);
-            if value.len() >= 6 && (sandbox::is_secret_env(key) || !known.is_empty() || !is_setting(value)) {
+            if value.len() >= 6 && (sandbox::is_secret_env(key) || !known.is_empty() || !is_plain(value)) {
                 out.push(value.to_string());
             }
         }
