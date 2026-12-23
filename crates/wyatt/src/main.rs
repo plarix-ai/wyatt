@@ -107,6 +107,10 @@ enum Cmd {
         /// State directory [env: WYATT_STATE]
         #[arg(long)]
         state: Option<PathBuf>,
+        /// The command is one string, a simple `git` or `gh` command that may
+        /// use its credential. Checked again inside the sandbox.
+        #[arg(long)]
+        brokered: bool,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -236,9 +240,15 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
-        Cmd::Exec { hide, protect, write, no_net, keep_env, state, command } => {
+        Cmd::Exec { hide, protect, write, no_net, keep_env, state, brokered, command } => {
             let spec = sandbox::Spec { hide, protect, write, net: !no_net };
-            Ok(ExitCode::from(cmd::exec::run(&spec, &state.unwrap_or_else(paths::state_dir), &keep_env, &command)))
+            Ok(ExitCode::from(cmd::exec::run(
+                spec,
+                &state.unwrap_or_else(paths::state_dir),
+                &keep_env,
+                &command,
+                brokered,
+            )))
         }
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
         Cmd::Init { agent: AgentCmd::Claude { settings, dry_run } } => ok(cmd::init::install(settings, dry_run)),

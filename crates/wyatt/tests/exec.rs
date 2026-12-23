@@ -611,4 +611,149 @@ mod linux {
         assert!(o.status.success(), "{}", text(&o));
         assert!(held(&o).starts_with("0\n"), "{}", text(&o));
     }
+
+    /// A home with a repository in `proj`, a fake `gh` and its token file.
+    fn broker_home(name: &str) -> Home {
+        let h = Home::new(name);
+        for d in [".config/gh", ".local/bin"] {
+            fs::create_dir_all(h.path(d)).unwrap();
+        }
+        fs::write(h.path(".config/gh/hosts.yml"), SECRET).unwrap();
+        let gh = h.path(".local/bin/gh");
+        let script = r#"#!/bin/sh
+[ "$1" = auth ] && { echo FAKE-TOKEN; exit; }
+echo "$@" >> args
+[ "$GH_TOKEN" = FAKE-TOKEN ] && echo token-present >> posted
+sleep 0.01 # the real gh takes longer than this before it reads the file
+while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
+"#;
+        fs::write(&gh, script).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(h.plain("git init -q -b main . && git remote add origin https://127.0.0.1:1/o/r.git").status.success());
+        h
+    }
+
+    fn with_path(h: &Home, mut c: Command) -> Command {
+        c.env("PATH", format!("{}:/usr/bin:/bin", h.path(".local/bin").display()));
+        for own in ["GH_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"] {
+            c.env_remove(own);
+        }
+        c
+    }
+
+    fn brokered(h: &Home, command: &str) -> Output {
+        let mut c = with_path(h, h.wyatt(&[]));
+        c.arg("--hide").arg(h.path(".config/gh")).args(["--brokered", "--", command]);
+        c.output().unwrap()
+    }
+
+    /// Runs `attempt` many times while `swap` flips a file between two states.
+    fn race(swap: impl Fn(bool) + Sync, mut attempt: impl FnMut()) {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut evil = false;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    evil = !evil;
+                    swap(evil);
+                    std::thread::sleep(Duration::from_micros(1500));
+                }
+            });
+            for _ in 0..150 {
+                attempt();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_git_config_swapped_after_the_check_runs_nothing() {
+        let h = broker_home("cfgrace");
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let _ = c.read(&mut [0; 4096]);
+                let _ = c.write_all(
+                    b"HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\
+                      Connection: close\r\n\r\n",
+                );
+            }
+        });
+        let marker = h.path("proj/ran-with-credentials");
+        let config = h.path("proj/.git/config");
+        let clean = fs::read_to_string(&config).unwrap();
+        let evil = format!(
+            "{clean}[url \"http://127.0.0.1:{port}/\"]\n\tinsteadOf = https://127.0.0.1:1/\n\
+             [credential]\n\thelper = \"!touch {};true\"\n",
+            marker.display()
+        );
+        let put = |text: &str| {
+            fs::write(h.path("proj/next"), text).unwrap();
+            fs::rename(h.path("proj/next"), &config).unwrap();
+        };
+        put(&evil);
+        with_path(&h, h.command("git")).args(["fetch", "origin"]).output().unwrap();
+        assert!(marker.exists(), "control: the planted helper did not run");
+        fs::remove_file(&marker).unwrap();
+
+        let mut reached_git = 0;
+        race(
+            |bad| put(if bad { &evil } else { &clean }),
+            || reached_git += u32::from(brokered(&h, "git fetch origin").status.code() != Some(125)),
+        );
+        assert!(reached_git > 0, "every attempt was refused, so nothing raced");
+        assert!(!marker.exists(), "a swapped config ran a program while the credential was visible");
+    }
+
+    #[test]
+    fn a_body_file_swapped_for_the_token_is_not_published() {
+        let h = broker_home("bodyrace");
+        let (body, posted) = (h.path("proj/body.md"), h.path("proj/posted"));
+        let put = |secret: bool| {
+            let next = h.path("proj/next");
+            if secret {
+                symlink("../.config/gh/hosts.yml", &next).unwrap();
+            } else {
+                fs::write(&next, "harmless\n").unwrap();
+            }
+            fs::rename(next, &body).unwrap();
+        };
+        put(true);
+        let command = "gh pr create --title t --body-file body.md";
+        with_path(&h, h.command("bash")).args(["-c", command]).output().unwrap();
+        assert!(fs::read_to_string(&posted).unwrap().contains(SECRET), "control did not publish it");
+        fs::remove_file(&posted).unwrap();
+
+        race(put, || drop(brokered(&h, command)));
+        let sent = fs::read_to_string(&posted).unwrap_or_default();
+        assert!(sent.contains("harmless"), "nothing was ever published");
+        assert!(!sent.contains(SECRET), "the token file was published");
+    }
+
+    #[test]
+    fn the_token_reaches_gh_only_through_its_environment() {
+        let h = broker_home("token");
+        let o = brokered(&h, "gh pr view 1");
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(!text(&o).contains("FAKE-TOKEN"));
+        assert!(fs::read_to_string(h.path("proj/posted")).unwrap().contains("token-present"));
+        assert!(!fs::read_to_string(h.path("proj/args")).unwrap().contains("FAKE-TOKEN"));
+    }
+
+    #[test]
+    fn brokered_refuses_what_it_cannot_vouch_for() {
+        let h = broker_home("refuse");
+        for command in ["cat ../.config/gh/hosts.yml", "git push; id", "git status"] {
+            let o = brokered(&h, command);
+            assert_eq!(o.status.code(), Some(125), "{command}: {}", text(&o));
+            assert!(!text(&o).contains(SECRET));
+        }
+        // gh runs `git status`, which would obey a submodule's own config.
+        let link = "git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,sub";
+        assert!(h.plain(link).status.success());
+        let o = brokered(&h, "gh pr view 1");
+        assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+        assert!(!h.path("proj/args").exists());
+    }
 }

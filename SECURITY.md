@@ -45,5 +45,10 @@ What it does not cover:
   available, so a kernel bug is not contained.
 - Run as root, a command keeps capabilities inside its own namespace. Root is not
   defended.
+- A brokered `git` or `gh` command runs with its credential visible. It is
+  checked again inside the sandbox against private copies of the repository's
+  config and of any `--body-file`. The user's own global git config is trusted.
+  `git pull` only fast-forwards, `git clone` is not brokered, and `git push -u`
+  does not record the upstream.
 - WSL2 is not tested. The Windows interop sockets are hidden.
 - In a container that forbids user namespaces or a new `/proc`, nothing runs.

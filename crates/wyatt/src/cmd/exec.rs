@@ -6,6 +6,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
+use crate::broker;
 use crate::sandbox::{self, Spec};
 
 /// Exit codes used by `env`, `timeout` and Docker for the same cases.
@@ -14,9 +15,19 @@ const CANNOT_RUN: u8 = 126;
 const NOT_FOUND: u8 = 127;
 
 /// Only returns if the command could not be started.
-pub fn run(spec: &Spec, state: &Path, keep_env: &[String], command: &[OsString]) -> u8 {
+pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsString], brokered: bool) -> u8 {
     let ready = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state);
-    let mut c = match ready.and_then(|()| sandbox::confine(spec, state, command)) {
+    let confined = ready.and_then(|()| {
+        // A brokered command is checked twice: here, and again inside.
+        let home = crate::paths::home();
+        let broker = brokered.then(|| broker::prepare(command, &home, &mut spec.hide, &spec.write)).transpose()?;
+        let plain = sandbox::confine(&spec, state, command)?;
+        match broker {
+            Some(b) => Ok((b.command()?, b.token)),
+            None => Ok((plain, None)),
+        }
+    });
+    let (mut c, token) = match confined {
         Ok(c) => c,
         Err(e) => {
             eprintln!("wyatt: the sandbox could not be set up, so the command did not run: {e}");
@@ -28,6 +39,10 @@ pub fn run(spec: &Spec, state: &Path, keep_env: &[String], command: &[OsString])
         if sandbox::is_secret_env(&n) && !keep_env.iter().any(|k| *k == n) {
             c.env_remove(&name);
         }
+    }
+    // After the sweep above: this one is meant for the command.
+    if let Some(token) = token {
+        c.env("GH_TOKEN", token);
     }
     let e = c.exec();
     eprintln!("wyatt: {}: {e}", command[0].to_string_lossy());
