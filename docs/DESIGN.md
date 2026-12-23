@@ -30,7 +30,7 @@ Memory files carry labels too, in a ledger. Ordinary source files are never labe
 | Tool | Decision |
 |---|---|
 | Bash | Rewritten with `updatedInput` to run under `wyatt exec`. Secrets are hidden, writes go to the project, temp and package caches only, agent settings and `.git/hooks`, `.git/config` are read-only. The working directory carries over to the next call |
-| Bash, `wyatt-secrets <command>` | For tests and dev servers that need `.env`. The project's env files are visible, everything else stays hidden, the network is cut, and their secret values are redacted from the output. Everything the command writes goes to a private layer that is thrown away, and its processes are killed when it ends. The session becomes `secret` |
+| Bash, `wyatt-secrets <command>` | For tests and dev servers that need `.env`. The project's env files are visible, everything else stays hidden, the network is cut, and their values are redacted from the output, except plainly ordinary ones ([LIMITATIONS.md](LIMITATIONS.md) says what still gets through). Everything the command writes goes to a private layer that is thrown away, and its processes are killed when it ends. The session becomes `secret` |
 | Bash, one simple `git push`, `gh pr create` and so on | Brokered: run with the git or GitHub credential visible, hardening flags added, project hooks off. Everything not on the fixed list runs in the normal sandbox |
 | Read, Edit, Write, NotebookEdit | Denied on a secret path. Edit and Write are also denied on agent settings, hooks, shell startup files and Wyatt's files |
 | Grep | Denied when the searched tree holds a secret file, with a hint to use `rg` in Bash, where secrets are hidden |

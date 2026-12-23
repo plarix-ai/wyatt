@@ -617,14 +617,15 @@ fn a_spec_is_used_once_and_long_lists_stay_off_the_command_line() {
 fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     const ENV: &[(&str, &str, bool)] = &[
         ("NODE_ENV", "development", false),
-        ("APP_NAME", "my-shop", false),
+        ("STAGE", "production", false),
         ("APP_URL", "http://localhost:3000", false),
-        ("PORT", "300000", false),
+        ("PORT", "8080", false),
         ("DB_HOST", "localhost", false),
-        ("DB_NAME", "postgres", false),
-        ("DB_POOL", "127.0.0.1:5432", false),
-        ("AWS_REGION", "us-east-1", false),
-        ("LOG_LEVEL", "verbose", false),
+        ("LOG_LEVEL", "warning", false),
+        ("CUSTOMER_SSN", "536904399", true),
+        ("APP_NAME", "my-shop", true),
+        ("DB_NAME", "postgres", true),
+        ("AWS_REGION", "us-east-1", true),
         ("DB_PASSWORD", "plainword", true),
         ("SECRET_KEY", "correcthorsebattery", true),
         ("STRIPE", concat!("sk_", "live_abcdefghijklmnopqrstuvwx"), true),
@@ -641,6 +642,21 @@ fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     for ((key, value, secret), line) in ENV.iter().zip(lines) {
         assert_eq!(!line.contains(value), *secret, "{key}: {line}");
     }
+}
+
+#[test]
+fn wyatt_secrets_closes_the_network_even_when_nothing_was_masked() {
+    let w = World::new("unmasked");
+    let (port, got) = listener();
+    w.write("home/proj/.env", "STAGE=test\n");
+    let o = w.bash("s", "wyatt-secrets true");
+    assert!(o.status.success() && !text(&o).contains("REDACTED"), "{}", text(&o));
+    assert!(w.labels()["sessions"]["s"]["secret"].is_object(), "{}", w.labels());
+    w.bash("s", &format!("echo AFTER > /dev/tcp/127.0.0.1/{port} || true"));
+    w.bash("other", &format!("echo OTHERS > /dev/tcp/127.0.0.1/{port}"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let got = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    assert!(got.contains("OTHERS") && !got.contains("AFTER"), "{got}");
 }
 
 #[cfg(target_os = "linux")]
