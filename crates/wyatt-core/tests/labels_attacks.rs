@@ -131,9 +131,9 @@ fn random_texts_come_back_exactly_and_mask_once() {
         assert_eq!(masker.mask(&mut vault, &anywhere), anywhere, "case {case}: {text:?}");
 
         let mut vault = Vault::default();
-        let private = masker.text(&mut vault, &text);
+        let private = masker.text(&mut vault, &text, &Seen::default());
         assert_eq!(vault.reveal(&private, as_is), text, "case {case}: {private:?}");
-        assert_eq!(masker.text(&mut vault, &private), private, "case {case}: {text:?}");
+        assert_eq!(masker.text(&mut vault, &private, &Seen::default()), private, "case {case}: {text:?}");
         let mut seen = Seen::default();
         seen.text(&private);
         let out = masker.mask_output(&mut vault, &text, Form::Text, &seen);
@@ -152,7 +152,7 @@ fn a_very_long_line_is_fine() {
         let out = masker.mask_output(&mut vault, &line, Form::Table, &Seen::default());
         assert!(!out.contains("Marta"));
         assert_eq!(vault.reveal(&out, as_is), line);
-        masker.text(&mut vault, &line);
+        masker.text(&mut vault, &line, &Seen::default());
     }
 }
 
@@ -224,7 +224,7 @@ fn a_name_is_found_in_any_case_and_alphabet() {
         assert_eq!(vault.reveal(&out, as_is), format!("cc {name}, today"));
     }
     // Chinese and Japanese put no space around a name.
-    let out = masker.text(&mut vault, "请联系王小明先生");
+    let out = masker.text(&mut vault, "请联系王小明先生", &Seen::default());
     assert!(!out.contains("王小明"), "{out}");
 }
 
@@ -234,6 +234,6 @@ fn a_full_name_that_is_part_of_a_word_does_not_hide_the_first_name() {
     cells.read("c.csv", "id,name\n1,Marta Vexley\n");
     let mut vault = Vault::default();
     let masker = Masker::new(&cells, &vault);
-    let out = masker.text(&mut vault, "Marta Vexleys account");
-    assert_eq!(out, "[[NAME_1]] Vexleys account");
+    let out = masker.text(&mut vault, "Marta Vexleys account", &Seen::default());
+    assert_eq!(out, "[[NAME_1]] account");
 }
