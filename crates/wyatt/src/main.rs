@@ -186,6 +186,16 @@ enum HookCmd {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
+    /// Run a command on private files: fill in the labels it holds, label the
+    /// values in its output and hide the files it wrote.
+    Private {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        job: String,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -294,8 +304,9 @@ fn main() -> ExitCode {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
                 Some(id) => spec::take(&state, &id),
-                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
-                    .map(|()| (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
+                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) }).map(|()| {
+                    (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, sealed: false }, keep_env)
+                }),
             };
             Ok(ExitCode::from(match loaded {
                 Ok((mut spec, keep_env)) => {
@@ -313,6 +324,9 @@ fn main() -> ExitCode {
         Cmd::Hook { cmd: HookCmd::Json } => Ok(ExitCode::from(cmd::adapter::json_hook())),
         Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
             session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
+        }
+        Cmd::Hook { cmd: HookCmd::Private { state, job, command } } => {
+            session::private_run(&state, &job, &command).map(ExitCode::from)
         }
         Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
             ok(cmd::init::install(settings, managed, dry_run))

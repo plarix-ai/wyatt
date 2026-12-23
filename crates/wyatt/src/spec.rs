@@ -24,6 +24,7 @@ struct Stored {
     write: Vec<Vec<u8>>,
     net: bool,
     keep_env: Vec<String>,
+    sealed: bool,
 }
 
 fn pack(paths: &[PathBuf]) -> Vec<Vec<u8>> {
@@ -69,6 +70,7 @@ pub fn save(state: &Path, spec: &Spec, keep_env: &[String]) -> io::Result<String
         write: pack(&spec.write),
         net: spec.net,
         keep_env: keep_env.to_vec(),
+        sealed: spec.sealed,
     };
     let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(file(state, &id)?)?;
     f.write_all(&serde_json::to_vec(&stored)?)?;
@@ -90,7 +92,7 @@ pub fn take(state: &Path, id: &str) -> io::Result<(Spec, Vec<String>)> {
     let bytes = fs::read(&path)?;
     fs::remove_file(&path)?;
     let s: Stored = serde_json::from_slice(&bytes)?;
-    let spec =
-        Spec { hide: unpack(s.hide), protect: unpack(s.protect), write: unpack(s.write), net: s.net, scratch: None };
+    let (hide, protect, write) = (unpack(s.hide), unpack(s.protect), unpack(s.write));
+    let spec = Spec { hide, protect, write, net: s.net, scratch: None, sealed: s.sealed };
     Ok((spec, s.keep_env))
 }

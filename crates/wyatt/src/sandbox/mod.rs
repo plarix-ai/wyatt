@@ -71,6 +71,9 @@ pub struct Spec {
     /// read-only and gives the command a private `TMPDIR`; until then
     /// `wyatt exec` refuses the flag there.
     pub scratch: Option<PathBuf>,
+    /// Temp directories are private and empty, and every process dies with the
+    /// command. Unlike `scratch`, the `write` directories are really written.
+    pub sealed: bool,
 }
 
 fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {
