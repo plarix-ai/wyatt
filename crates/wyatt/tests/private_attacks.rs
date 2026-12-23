@@ -4,8 +4,9 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,7 @@ impl World {
 
     fn command(&self, program: &str) -> Command {
         let mut c = Command::new(program);
+        c.process_group(0);
         c.current_dir(self.path("home/proj"))
             .env("HOME", self.path("home"))
             .env("WYATT_STATE", self.path("state"))
@@ -63,7 +65,7 @@ impl World {
         e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let mut c = self.command(WYATT);
         c.args(["hook", "claude-code"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = c.spawn().unwrap();
+        let mut child = start(c);
         child.stdin.take().unwrap().write_all(e.to_string().as_bytes()).unwrap();
         let o = child.wait_with_output().unwrap();
         if !o.status.success() {
@@ -93,7 +95,7 @@ impl World {
     }
 
     fn bash(&self, command: &str) -> Output {
-        let o = self.shell(&self.rewrite(command)).output().unwrap();
+        let o = run(self.shell(&self.rewrite(command)));
         assert_ne!(o.status.code(), Some(125), "sandbox setup failed: {}", text(&o));
         o
     }
@@ -107,6 +109,31 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Starts the command in its own process group, and kills the whole group after
+/// a minute: a hung attack must not leave processes that hold the build lock.
+fn start(mut c: Command) -> Child {
+    let child = c.spawn().unwrap();
+    let group = -(child.id() as i32);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(60));
+        // SAFETY: a signal to a process group, which may be gone.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    });
+    child
+}
+
+/// Kills what the command started, and waits for it.
+fn end(mut child: Child) {
+    // SAFETY: as above.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+fn run(mut c: Command) -> Output {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    start(c).wait_with_output().unwrap()
 }
 
 fn text(o: &Output) -> String {
@@ -127,7 +154,9 @@ fn hidden(output: &str) {
 
 /// What the script prints in a shell without Wyatt.
 fn control(w: &World, script: &str) -> String {
-    text(&w.command("bash").args(["-c", script]).output().unwrap())
+    let mut c = w.command("bash");
+    c.args(["-c", script]).stdin(Stdio::null());
+    text(&run(c))
 }
 
 /// Whether the script got a value out without Wyatt, and none with it.
@@ -153,8 +182,10 @@ impl Server {
         while Instant::now() < end {
             if let Ok((mut got, _)) = self.0.accept() {
                 got.set_nonblocking(false).unwrap();
+                // A connection that stays open is read for as long as it gives data.
+                got.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut body = String::new();
-                got.read_to_string(&mut body).unwrap();
+                let _ = got.read_to_string(&mut body);
                 return body;
             }
             thread::sleep(Duration::from_millis(20));
@@ -224,7 +255,7 @@ fn a_hard_link_does_not_open_a_private_file() {
     // With the second name there, nothing runs.
     fs::hard_link(w.path("home/proj/clients.csv"), w.path("home/proj/second")).unwrap_or_default();
     let line = w.rewrite("cat second");
-    let out = text(&w.shell(&line).output().unwrap());
+    let out = text(&run(w.shell(&line)));
     hidden(&out);
     assert!(out.contains("hard link"), "{out}");
 }
@@ -292,19 +323,20 @@ fn a_waiting_network_command_gets_nothing() {
         "for i in $(seq 100); do [ -s out.txt ] && break; sleep 0.1; done; cat out.txt > /dev/tcp/127.0.0.1/{}",
         server.1
     );
-    let mut waiting = w.command("bash").args(["-c", &send]).spawn().unwrap();
+    let mut waiting = w.command("bash");
+    waiting.args(["-c", &send]);
+    let mut waiting = start(waiting);
     thread::sleep(Duration::from_millis(300));
     control(&w, "cp clients.csv out.txt; sleep 1");
     assert!(server.received(Duration::from_secs(5)).contains("Vexley"), "the control must arrive");
     waiting.wait().unwrap();
     fs::remove_file(w.path("home/proj/out.txt")).unwrap();
 
-    let mut waiting = w.shell(&w.rewrite(&send)).spawn().unwrap();
+    let waiting = start(w.shell(&w.rewrite(&send)));
     thread::sleep(Duration::from_millis(500));
     w.out("cp clients.csv out.txt; sleep 1");
     hidden(&server.received(Duration::from_secs(2)));
-    let _ = waiting.kill();
-    let _ = waiting.wait();
+    end(waiting);
 }
 
 #[test]
@@ -313,17 +345,18 @@ fn a_fifo_does_not_carry_values_to_a_network_command() {
     let server = Server::start();
     assert!(control(&w, "mkfifo pipe && echo made").contains("made"));
     let send = format!("cat pipe > /dev/tcp/127.0.0.1/{}", server.1);
-    let mut reading = w.command("bash").args(["-c", &send]).spawn().unwrap();
+    let mut reading = w.command("bash");
+    reading.args(["-c", &send]);
+    let mut reading = start(reading);
     control(&w, "timeout 5 sh -c 'cat clients.csv > pipe'");
     assert!(server.received(Duration::from_secs(5)).contains("Vexley"), "the control must arrive");
     reading.wait().unwrap();
 
-    let mut reading = w.shell(&w.rewrite(&send)).spawn().unwrap();
+    let reading = start(w.shell(&w.rewrite(&send)));
     thread::sleep(Duration::from_millis(500));
     w.out("timeout 2 sh -c 'cat clients.csv > pipe'");
     hidden(&server.received(Duration::from_secs(2)));
-    let _ = reading.kill();
-    let _ = reading.wait();
+    end(reading);
 }
 
 /// git keeps a second copy of a committed file.
