@@ -84,8 +84,9 @@ main() {
     fetch "$base/$name.sha256" "$tmp/$name.sha256"
     want=$(cut -d ' ' -f 1 <"$tmp/$name.sha256")
     got=$(sha256 "$tmp/$name")
-    [ -n "$want" ] && [ "$want" = "$got" ] ||
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
         die "checksum mismatch for $name (expected $want, got $got); nothing was installed"
+    fi
 
     mkdir "$tmp/out"
     tar -xzf "$tmp/$name" -C "$tmp/out"
