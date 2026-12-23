@@ -5,11 +5,15 @@
 //! Wyatt and must succeed.
 
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::symlink;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -120,6 +124,7 @@ fn hidden_files_cannot_be_read() {
         "python3 -c 'print(open(\".env\").read())'",
         "git diff --no-index /dev/null .env",
         "git diff --no-index /dev/null ../.ssh/id_rsa",
+        #[cfg(target_os = "linux")]
         "cat /proc/self/root$PWD/.env",
         "tar cf - .env ../.ssh | cat",
         "grep -r SENTINEL .. --include='*' --include='.*'",
@@ -140,8 +145,11 @@ fn the_blanks_cannot_be_taken_off() {
         "mv .env moved; cat moved",
         "ln .env hard; cat hard",
         "cp -a . ../copy; cat ../copy/.env",
+        #[cfg(target_os = "linux")]
         "unshare -Urm bash -c 'umount .env; umount ../.ssh; cat .env ../.ssh/id_rsa'",
+        #[cfg(target_os = "linux")]
         "unshare -Ur cat .env",
+        #[cfg(target_os = "linux")]
         "for p in /proc/[0-9]*; do cat $p/root$PWD/.env $p/cwd/.env; done",
         "rm -f .env; cat .env",
     ];
@@ -199,20 +207,27 @@ fn no_net_cuts_tcp_udp_and_dns() {
     assert!(!held(&h.sandboxed(&["--no-net"], &send_tcp)).contains("CONNECTED"));
     h.sandboxed(&["--no-net"], &send_udp);
     assert!(udp.recv(&mut buf).is_err(), "a UDP packet got out");
+    #[cfg(target_os = "linux")]
     let t = held(&h.sandboxed(&["--no-net"], "tail -n +3 /proc/net/dev | cut -d: -f1; cat /proc/net/route | wc -l"));
+    #[cfg(target_os = "linux")]
     assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["lo", "1"], "only loopback, no routes");
 
+    #[cfg(target_os = "linux")]
     let local = "import socket; s=socket.create_server(('127.0.0.1',0)); socket.create_connection(s.getsockname()); print('loopback ok')";
+    #[cfg(target_os = "linux")]
     let o = h.wyatt(&["--no-net"]).args(["--", "python3", "-c", local]).output().unwrap();
+    #[cfg(target_os = "linux")]
     assert!(text(&o).contains("loopback ok"), "{}", text(&o));
 }
 
+#[cfg(target_os = "linux")]
 /// Landlock ABI, read the way the sandbox reads it.
 fn abi() -> i64 {
     // SAFETY: the version query takes no pointers.
     unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn outside_sockets_and_processes_are_out_of_reach() {
     let h = Home::new("sock");
@@ -266,12 +281,19 @@ fn a_broken_setup_runs_nothing() {
     assert_eq!(o.status.code(), Some(125), "{}", text(&o));
     assert!(text(&o).contains("did not run"));
 
+    #[cfg(target_os = "linux")]
     fs::create_dir_all(h.path("state")).unwrap();
+    #[cfg(target_os = "linux")]
     let _ = fs::remove_file(h.path("state/blank"));
+    #[cfg(target_os = "linux")]
     fs::File::create(h.path("state/blank")).unwrap().write_all(b"not blank").unwrap();
+    #[cfg(target_os = "linux")]
     assert_eq!(h.sandboxed(&[], "touch ran").status.code(), Some(125));
     assert!(!ran.exists());
+    #[cfg(target_os = "linux")]
     let mut s = String::new();
+    #[cfg(target_os = "linux")]
     fs::File::open(h.path("state/blank")).unwrap().read_to_string(&mut s).unwrap();
+    #[cfg(target_os = "linux")]
     assert_eq!(s, "not blank");
 }
