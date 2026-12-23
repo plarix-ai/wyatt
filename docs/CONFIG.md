@@ -6,14 +6,14 @@ Wyatt needs no configuration. One optional file changes what it treats as secret
 $XDG_CONFIG_HOME/wyatt/config.yaml    # usually ~/.config/wyatt/config.yaml
 ```
 
-Every key is optional.
+Every key is optional. `~/` is your home directory and a relative path is relative to the project. An unknown key or a bad value blocks every tool call until the file is fixed.
 
 ```yaml
 hide:                      # more paths that are secrets
   - ~/work/customer-data
   - ~/.netrc.work
 show:                      # paths Wyatt would hide that the agent may read
-  - ~/code/app/.env.example
+  - testdata/fake.pem
 write:                     # more places shell commands may write
   - ~/code/shared-lib
 trusted_mcp:               # MCP servers whose output does not mark the session untrusted
@@ -29,6 +29,8 @@ keep_env:                  # variables to pass on although the name looks secret
 | `write` | paths or globs | Writable from Bash, in addition to the project, temp and package caches |
 | `trusted_mcp` | server names | Output of these servers does not set the `untrusted` label |
 | `keep_env` | variable names | These variables reach shell commands |
+
+`show` works on a secret as `wyatt scan --json` lists it: it cannot open one file inside a hidden folder such as `~/.ssh`.
 
 `show`, `write`, `trusted_mcp` and `keep_env` each remove some protection. The agent can neither read nor write this file.
 

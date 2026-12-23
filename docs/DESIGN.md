@@ -29,7 +29,7 @@ Memory files carry labels too, in a ledger. Ordinary source files are never labe
 
 | Tool | Decision |
 |---|---|
-| Bash | Rewritten with `updatedInput` to run under `wyatt exec`. Secrets are hidden, writes go to the project, temp and package caches only, agent settings and `.git/hooks`, `.git/config` are read-only. The working directory carries over to the next call |
+| Bash | Rewritten with `updatedInput` to run under `wyatt exec`. Secrets are hidden, writes go to the project, temp and package caches only, agent settings and `.git/hooks`, `.git/config` are read-only, and outside processes cannot be seen. The working directory carries over to the next call |
 | Bash, `wyatt-secrets <command>` | For tests and dev servers that need `.env`. The project's env files are visible, everything else stays hidden, the network is cut, and their values are redacted from the output, except plainly ordinary ones ([LIMITATIONS.md](LIMITATIONS.md) says what still gets through). Everything the command writes goes to a private layer that is thrown away, and its processes are killed when it ends. The session becomes `secret` |
 | Bash, one simple `git push`, `gh pr create` and so on | Brokered: run with the git or GitHub credential visible, hardening flags added, project hooks off. Everything not on the fixed list runs in the normal sandbox |
 | Read, Edit, Write, NotebookEdit | Denied on a secret path. Edit and Write are also denied on agent settings, hooks, shell startup files and Wyatt's files |
@@ -45,7 +45,7 @@ If the hook cannot decide, for any reason, the call is blocked.
 
 - `$XDG_CONFIG_HOME/wyatt/config.yaml`, all keys optional: `hide`, `show`, `write` (lists of paths or globs), `trusted_mcp` (server names), `keep_env` (variable names).
 - `$XDG_CONFIG_HOME/wyatt/policy.yaml`, optional: extra rules in the policy language ([POLICY.md](POLICY.md)). A matching `deny` or `approve` is added to the built-in decision. An `allow` there never loosens it.
-- `$XDG_STATE_HOME/wyatt/`: `audit.jsonl`, `audit.key`, `audit.pub`, `blank`, `sessions/`, `files.json`.
+- `$XDG_STATE_HOME/wyatt/`: `audit.jsonl`, `audit.key`, `audit.pub`, `blank`, `sessions/`, `files.json`, `spec/` (what the next command may see), `quarantine/`.
 
 The agent can neither read nor write any of these.
 
@@ -54,7 +54,8 @@ The agent can neither read nor write any of these.
 | File | Holds |
 |---|---|
 | `wyatt-core` | the policy language and the redactor; no I/O and no clock |
-| `sandbox.rs`, `cmd/exec.rs` | the kernel sandbox |
+| `sandbox/`, `cmd/exec.rs` | the kernel sandbox |
+| `config.rs` | `config.yaml` |
 | `secrets.rs` | which files are secrets |
 | `broker.rs` | which `git` and `gh` commands may use a credential |
 | `state.rs` | session labels and the file ledger, under a file lock |

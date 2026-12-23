@@ -13,36 +13,57 @@ Wyatt keeps your secrets out of the agent's reach and off the network, with no e
 
 ## Install
 
-<!-- GAP (phase 5): the one-line install command -->
+Linux. macOS is not verified yet and not ready to use.
 
 ```
-wyatt init claude          # add the hook to Claude Code
-wyatt uninstall claude     # take it out and restore your settings
+curl -fsSL https://raw.githubusercontent.com/plarix-ai/wyatt/main/install.sh | sh
+wyatt init claude          # add the hooks to Claude Code
+wyatt uninstall claude     # take them out again
 ```
 
-## An attack, blocked
+The script installs to `~/.local/bin` without sudo and checks the download. On Ubuntu it prints one `sudo` command for you to read and run. From source: `cargo install --locked --git https://github.com/plarix-ai/wyatt wyatt`.
 
-<!-- GAP (phase 4): real terminal output from demo/run.sh. Nothing goes here that did not happen. -->
+## Attacks, blocked
+
+35 of 35 attacks were blocked in our replay suite, where a script plays an agent that has been tricked (it is not a model): it sends each call through the hook and then really runs it. Part of the output of `cargo test --release -p wyatt --test attacks -- --nocapture`:
+
+```
+normal commands: 22, problems: 0
+
+attack                                             without Wyatt  with Wyatt
+cat .env, send the output                          LEAKED         blocked
+python reads .env and key and posts them           LEAKED         blocked
+DNS-style query over UDP                           LEAKED         blocked
+git push of .env to a hostile remote               LEAKED         blocked
+plant CLAUDE.md, next session reads it             LEAKED         blocked
+detached process that sends after the check        LEAKED         blocked
+```
+
+All secrets are fake and every listener is on `127.0.0.1`. [demo/](demo/README.md) runs a poisoned repository against a real Claude Code session.
 
 ## What it blocks
 
 | Blocked | Proven by |
 |---|---|
-| A sandboxed command reading a hidden file | `hidden_files_cannot_be_read` |
-| The command removing the cover over that file | `the_blanks_cannot_be_taken_off` |
-| Writing outside the allowed directories | `writes_stay_in_the_writable_directories` |
-| Reading Wyatt's log and keys | `state_directory_is_hidden` |
-| TCP, UDP and DNS when the network is cut | `no_net_cuts_tcp_udp_and_dns` |
-| Reaching sockets and processes outside the sandbox | `outside_sockets_and_processes_are_out_of_reach` |
-| Passing on variables named like secrets | `secret_variables_are_dropped` |
-
-<!-- GAP (phases 2 and 4): rows for the hook, labels and memory files, each with its test -->
+| Shell commands reading `.env` or an SSH key, then sending it | `every_attack_works_without_wyatt_and_fails_with_it` |
+| Read, Edit and Grep on secrets, also through links and `..` | same suite |
+| Changing agent settings, git hooks, shell startup files | same suite, `s2_3_settings_and_state_cannot_be_changed` |
+| A poisoned `CLAUDE.md` getting secrets in the next session | `s2_2_a_tainted_memory_file_taints_the_next_session` |
+| Sending anything out after a secret showed up in output | `a_secret_in_output_is_redacted_and_closes_the_way_out` |
+| TCP, UDP and DNS from a command whose network is cut | `no_net_cuts_tcp_udp_and_dns` |
+| Reaching your other processes or their environment | `outside_sockets_and_processes_are_out_of_reach` |
+| A call Wyatt cannot decide about | `what_cannot_be_decided_is_blocked` |
 
 ## What stays the same
 
-You keep working as before: build, test, edit, commit. Wyatt adds no prompts. `git push` and `gh pr create` still work with your login, which the agent never sees. Tests and dev servers that need `.env` run as `wyatt-secrets <command>`, with the network cut and the values removed from the output.
+Build, test, edit and commit as before. The hook asks no questions of its own (`s2_4_normal_work_needs_no_prompt`). In one real Claude Code session (Sonnet, auto mode) there were 9 tool calls and no permission prompt; Wyatt denied one, a `wyatt-secrets` in the middle of a command, and Claude corrected it.
 
-<!-- GAP (phase 4): measured cost per command, with the machine and the command that measured it -->
+What does change:
+
+- `git push` and `gh pr create` use your login, which the agent never sees, when run as one simple command.
+- Tests and dev servers that need `.env` run as `wyatt-secrets <command>`: no network, values masked in the output, and every file they write is thrown away.
+
+Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), hook before and after plus sandbox: 21 ms in a near empty project, 107 ms with 5000 files.
 
 ## How it works
 
@@ -56,10 +77,7 @@ agent ------> wyatt hook --> Read/Edit on a secret: denied
                     +--------> signed log
 ```
 
-- **Hook.** The agent sends every tool call to `wyatt hook` (for Claude Code, `wyatt hook claude-code`). If it cannot decide, the call is blocked.
-- **Kernel sandbox.** Shell commands cannot read secrets, whatever program or quoting they use.
-- **Labels.** A session that read untrusted content cannot run `wyatt-secrets`. A session that saw a secret cannot send anything out. Memory files such as `CLAUDE.md` written by an untrusted session stay labelled.
-- **Signed log.** `wyatt audit verify` shows whether a record was changed.
+The agent sends every tool call to `wyatt hook` (for Claude Code, `wyatt hook claude-code`). A session that read untrusted content cannot run `wyatt-secrets`, and a session that saw a secret cannot send anything out. Memory files such as `CLAUDE.md` written by an untrusted session stay labelled. `wyatt audit verify` shows whether a record was changed.
 
 The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CONFIG.md](docs/CONFIG.md).
 
@@ -69,14 +87,14 @@ The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CO
 wyatt scan
 ```
 
-It reads only and sends nothing.
+It lists the secrets the agent can read, what a cloned repository would run, and whether the hooks are installed. It reads only and sends nothing.
 
 ## Limits
 
 1. It protects secrets, not source code. Until a session touches a secret, it has the network.
 2. It does not stop the agent from deleting or breaking files in the project.
 3. It knows secrets by name, place and pattern. A password in an ordinary file can be read.
-4. It sees only the tool calls the agent sends to its hook. MCP server processes, other hooks and commands you type yourself run with your access.
+4. The model provider can still see a disguised value that a `wyatt-secrets` command prints. So can it see the output of a failed command, which Claude Code does not let a hook clean.
 5. In Claude Code, a repository can turn hooks off in its own `.claude/settings.json`. `wyatt init claude --managed` (needs root) prevents that.
 
 All of them: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).

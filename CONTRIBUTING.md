@@ -12,4 +12,4 @@ Tests run the real binary against the real kernel, with no mocks. Where an attac
 
 A bug fix comes with a test that failed before it. A change to what is blocked or allowed also updates [docs/DESIGN.md](docs/DESIGN.md) and [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
-**Security holes:** do not put the details in a public issue. Open an issue that only asks for a private contact.
+**Security holes:** follow [SECURITY.md](SECURITY.md). Do not put the details in a public issue.

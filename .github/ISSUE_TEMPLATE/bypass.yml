@@ -4,7 +4,7 @@ labels: [security]
 body:
   - type: markdown
     attributes:
-      value: Do not describe the hole here, this issue is public. Say only that you found one, and we will arrange a private channel.
+      value: Do not describe the hole here, this issue is public. Use the Security tab, Report a vulnerability (see SECURITY.md). If that button is missing, say only that you found one here.
   - type: input
     attributes:
       label: How to reach you

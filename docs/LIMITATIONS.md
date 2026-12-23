@@ -4,15 +4,19 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 ## What it protects
 
+**Linux only for now.** macOS builds are not verified and not ready to use. WSL2 is not tested.
+
 **Secrets, not source code.** Ordinary files stay readable, and a session that has not touched a secret keeps the network. A manipulated agent can send your code out. If the code itself is secret, do not give the agent a network.
 
 **Not against harm that needs no secret.** The agent can delete or rewrite files in the project. Commit and push often.
 
-**Only secrets it can recognise.** Secret files are found by name, by place and by looking for keys in the project. A password in an ordinary file, a copy of a secret, a hard link to it or an old commit in git history can be read. Add your own paths under `hide` in [CONFIG.md](CONFIG.md).
+**Only secrets it can recognise.** Secret files are found by name, by place and by looking for keys in the project. A password in an ordinary file, a copy of a secret or an old commit in git history can be read. Add your own paths under `hide` in [CONFIG.md](CONFIG.md).
 
 **Secrets typed into the chat are not protected.** Neither is anything the agent already holds before Wyatt sees it.
 
 **Detection in output is by pattern.** The redactor knows common token formats, key blocks, credentials in URLs and `key=value` assignments. It misses unknown formats and secrets that are encoded, split or reworded.
+
+**The output of a failed command is not cleaned.** Claude Code lets a hook replace the output of a successful call only. A secret that a failing command prints reaches the model. A high-confidence one still labels the session `secret`.
 
 **Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped from shell commands. A credential in a variable with an ordinary name is passed on.
 
@@ -38,19 +42,29 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Labels do not expire.** Only `wyatt trust`, run by you, removes one.
 
+## `wyatt-secrets`
+
+**The model provider can still see a disguised secret.** The output of the command goes to the model. Wyatt masks the values of the env files there, plain and in a few common encodings (reversed, base64, hex). A command that prints a value in another form (spaced out, split in two, as character codes, shifted, base32, encoded twice) gets it past the mask, and the model and its provider see it. Text matching cannot close this. What holds anyway: the command has no network, everything it writes is thrown away, and the session is labelled `secret`, so later commands have no network either.
+
+**Some values are never masked.** Values shorter than 6 characters, and plainly ordinary ones: `true`, `false`, `development`, `production`, `test`, `localhost`, log levels, ports and URLs without credentials. A variable whose name says it is a secret is masked even then.
+
+**Files it writes are lost.** Snapshots, coverage reports and build output of that command are thrown away.
+
+## `git` and `gh`
+
+**Only simple commands get your login.** A chained or unknown form runs in the normal sandbox, without credentials. `git clone` of a private repository does not work, `git pull` only fast-forwards and `git push -u` does not record the upstream. Your global git config is trusted.
+
 ## The sandbox
 
-**It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), and some containers block them too. The command then does not run and Wyatt exits 125.
+**It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor; the installer prints the command that loads Wyatt's profile. Containers that forbid user namespaces run nothing: the command exits 125.
 
-**It hides the paths it is given, not every copy.**
+**Files are hidden by path.** A copy, or the same directory mounted somewhere else, is a different path.
 
-**A protected path holds the file, not its parent directories.** Inside a writable directory, a command can rename a parent and put a new file in its place.
+**Files that appear later.** A secret file created after a command started is readable by that command. This includes a hidden file that another program replaces by renaming a new one over it, as many editors do.
 
-**Older kernels protect less.** Unix sockets made outside the sandbox are blocked by the kernel from Landlock ABI 9. Before that, only well-known sockets are hidden (D-Bus, Docker, Podman, containerd, snapd, X11, tmux and `/run/user/<uid>`). Signals to outside processes are blocked from ABI 6 (Linux 6.12).
+**With the network on, older kernels protect less.** Abstract Unix sockets are reachable before Landlock ABI 6 (Linux 6.12), and path sockets outside the hidden list before ABI 9.
 
-**Other processes can be listed.** A command can read the names and arguments of your other processes in `/proc`, but not their environment or files. Do not pass secrets as command line arguments.
-
-**No seccomp filter and no resource limits.** The sandbox limits files, sockets and network, not system calls, memory or process count.
+**No system call filter and no resource limits.** The sandbox limits files, processes, sockets and network, not system calls, memory or process count.
 
 **Root and kernel exploits are out of scope.**
 
