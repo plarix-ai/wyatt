@@ -52,6 +52,20 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Arguments are not blocked by DLP.** Secrets in arguments are redacted in the audit log, but the call is decided by rules alone. Use labels to stop a session that has seen a secret from sending things out.
 
+## `wyatt exec`
+
+**It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), and some containers block them too. The command then does not run and Wyatt exits 125.
+
+**It hides the paths it is given, not every copy.** A secret that is also in another file, a hard link elsewhere or the git history can be read there.
+
+**`--protect` holds the file, not its parent directories.** Inside a `--write` directory, a command can rename a parent of the protected path and put a new file in its place. Protect the topmost directory (`proj/.claude`, not `proj/.claude/settings.json`).
+
+**Older kernels protect less.** Connections to Unix sockets made outside the sandbox are blocked by the kernel from Landlock ABI 9. Before that, only well-known sockets are hidden (D-Bus, Docker, Podman, containerd, snapd, X11, tmux and everything in `/run/user/<uid>`). Signals to outside processes are blocked from ABI 6 (Linux 6.12).
+
+**Other processes can be listed.** The command can read the names and arguments of your other processes in `/proc`, but not their environment or files.
+
+**Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped. A credential in a variable with an ordinary name is passed on.
+
 ## Audit log
 
 **Removing the end of the log is not detectable from the log alone.** Each record is chained to the one before and signed, so an edit, a deletion in the middle or a reorder is caught. Cutting records off the end leaves a shorter log that still verifies. Stream records off the host (`wyatt audit tail -f --json`) so a copy exists that the host cannot change.

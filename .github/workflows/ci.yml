@@ -27,6 +27,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked
+      - name: Allow user namespaces, which Ubuntu blocks and wyatt exec needs
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked
 
   msrv:
