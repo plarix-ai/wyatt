@@ -27,9 +27,6 @@ pub fn hide_secrets(hide: &mut Vec<PathBuf>, show: &[PathBuf]) -> io::Result<()>
 pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsString], brokered: bool) -> u8 {
     let ready = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state);
     let confined = ready.and_then(|()| {
-        if spec.scratch.is_some() && !cfg!(target_os = "linux") {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "--scratch needs Linux"));
-        }
         // A brokered command is checked twice: here, and again inside.
         let home = crate::paths::home();
         let broker = brokered.then(|| broker::prepare(command, &home, &mut spec.hide, &spec.write)).transpose()?;

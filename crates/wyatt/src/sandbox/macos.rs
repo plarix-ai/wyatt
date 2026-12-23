@@ -45,13 +45,19 @@ const BASE: &str = r##"(version 1)
   (global-name "com.apple.system.notification_center")
   (global-name "com.apple.logd")
   (global-name "com.apple.bsd.dirhelper")
-  (global-name "com.apple.FSEvents")
-  (global-name "com.apple.trustd")
-  (global-name "com.apple.trustd.agent"))
+  (global-name "com.apple.FSEvents"))
 "##;
+
+/// trustd above is left out too: it fetches the URLs a certificate names.
+/// Shared memory and SysV queues would hand data to a later, networked command.
+const NETWORK_OFF: &str = r#"(deny network*)
+(deny ipc-posix-shm-write-create ipc-posix-shm-write-data)
+(deny ipc-sysv-shm ipc-sysv-msg)"#;
 
 const NETWORK_ON: &str = r#"(allow mach-lookup
   (global-name "com.apple.networkd")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
   (global-name "com.apple.ocspd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
   (global-name "com.apple.SystemConfiguration.configd"))
@@ -83,6 +89,14 @@ impl Profile {
         self.text.push_str(rule);
         self.text.push('\n');
     }
+
+    /// Lets the command write below `dir`, and keep its own sockets there.
+    fn writable(&mut self, dir: &Path) {
+        let at = self.param(dir);
+        self.rule(&format!("(allow file-write* (subpath {at}))"));
+        self.rule(&format!("(allow network-bind (local unix-socket (subpath {at})))"));
+        self.rule(&format!("(allow network-outbound (remote unix-socket (subpath {at})))"));
+    }
 }
 
 fn profile(spec: &Spec, state: &Path) -> io::Result<Profile> {
@@ -91,15 +105,15 @@ fn profile(spec: &Spec, state: &Path) -> io::Result<Profile> {
     hide.extend(keychains());
     let (hide, protect) = (resolve(&hide)?, resolve(&spec.protect)?);
 
+    // Without overlays, a scratch run may write its scratch directory only.
+    let scratch = spec.scratch.as_deref().map(empty_dir).transpose()?;
+    let write = if scratch.is_some() { &[][..] } else { &spec.write[..] };
+
     let mut p = Profile { text: BASE.to_string(), params: Vec::new() };
-    p.rule(if spec.net { NETWORK_ON } else { "(deny network*)" });
-    for path in &spec.write {
+    p.rule(if spec.net { NETWORK_ON } else { NETWORK_OFF });
+    for path in write {
         let real = fs::canonicalize(path).map_err(ctx(format_args!("writable path {}", path.display())))?;
-        let at = p.param(&real);
-        p.rule(&format!("(allow file-write* (subpath {at}))"));
-        // Sockets the command makes for itself live where it can write.
-        p.rule(&format!("(allow network-bind (local unix-socket (subpath {at})))"));
-        p.rule(&format!("(allow network-outbound (remote unix-socket (subpath {at})))"));
+        p.writable(&real);
     }
     // The ssh agent and tmux keep their sockets in the shared temp directory.
     p.rule(
@@ -122,7 +136,27 @@ fn profile(spec: &Spec, state: &Path) -> io::Result<Profile> {
         let at = p.param(path);
         p.rule(&format!("(deny file-write-unlink (literal {at}))"));
     }
+    // Last, because the scratch directory lies inside the hidden state.
+    if let Some(dir) = &scratch {
+        p.writable(dir);
+        let at = p.param(dir);
+        p.rule(&format!("(allow file-read* (subpath {at}))"));
+        for up in dir.ancestors().skip(1) {
+            let at = p.param(up);
+            p.rule(&format!("(allow file-read-metadata (literal {at}))"));
+        }
+    }
     Ok(p)
+}
+
+/// The scratch directory's real path. Anything in it would become writable.
+fn empty_dir(dir: &Path) -> io::Result<PathBuf> {
+    let what = || format!("scratch directory {}", dir.display());
+    let real = fs::canonicalize(dir).map_err(ctx(what()))?;
+    if fs::read_dir(&real).map_err(ctx(what()))?.next().is_some() {
+        return Err(io::Error::other(format!("{}: not empty", what())));
+    }
+    Ok(real)
 }
 
 /// Returns `command` wrapped in `sandbox-exec`. The profile is tried first, so
@@ -144,6 +178,12 @@ pub fn confine(spec: &Spec, state: &Path, command: &[OsString]) -> io::Result<Co
     }
     let mut c = sandbox();
     // The shell turns a missing program into 127 and one that cannot run into 126.
-    c.args(["/bin/sh", "-c", "exec -- \"$0\" \"$@\""]).args(command);
+    let mut run = String::from("exec -- \"$0\" \"$@\"");
+    if let Some(dir) = &spec.scratch {
+        // The wrapper's fd 9 is a file outside; a scratch run keeps nothing.
+        run.push_str(" 9>/dev/null");
+        c.env("TMPDIR", fs::canonicalize(dir)?);
+    }
+    c.args(["/bin/sh", "-c", &run]).args(command);
     Ok(c)
 }

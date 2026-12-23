@@ -3,6 +3,7 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
+use std::net::TcpListener;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -180,4 +181,85 @@ fn a_missing_program_is_reported_as_such() {
     let h = Home::new("codes");
     assert_eq!(h.sandboxed(&[], "exit 7").status.code(), Some(7));
     assert_eq!(h.sandboxed(&[], "no-such-program").status.code(), Some(127));
+}
+
+// The three tests below are what a private command asks of the sandbox.
+
+#[test]
+fn without_net_nothing_gets_out() {
+    let h = Home::new("nonet");
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let send = format!("exec 3<>/dev/tcp/127.0.0.1/{} && echo CONNECTED", tcp.local_addr().unwrap().port());
+    // Shared memory outlives the command, so a networked one could pick it up.
+    let shm = |create: &str| {
+        format!(
+            "python3 -c 'from multiprocessing import shared_memory as m, resource_tracker as t; \
+             s=m.SharedMemory(\"wy{}\", {create}, 16); t.unregister(s._name, \"shared_memory\"); print(\"SHARED\")'",
+            std::process::id()
+        )
+    };
+    let unlink = format!(
+        "python3 -c 'from multiprocessing import shared_memory as m; m.SharedMemory(\"wy{}\").unlink()'",
+        std::process::id()
+    );
+    for (script, word) in [(send, "CONNECTED"), (shm("True"), "SHARED")] {
+        assert!(text(&h.plain(&script)).contains(word), "control: {script}");
+        h.plain(&unlink);
+        let o = h.sandboxed(&["--no-net"], &script);
+        assert!(!text(&o).contains(word), "{script}: {}", text(&o));
+    }
+}
+
+#[test]
+fn only_the_write_list_can_be_written() {
+    let h = Home::new("narrow");
+    fs::create_dir_all(h.path("other")).unwrap();
+    let script = "echo a > new; echo b > sub/new; echo c > ../other/new; echo d > ../new";
+    let outside = ["other/new", "new"];
+    assert!(h.plain(script).status.success());
+    for f in ["proj/new", "proj/sub/new", outside[0], outside[1]] {
+        fs::remove_file(h.path(f)).unwrap();
+    }
+    h.sandboxed(&["--no-net"], script);
+    assert!(h.path("proj/new").exists() && h.path("proj/sub/new").exists());
+    for f in outside {
+        assert!(!h.path(f).exists(), "wrote {f}");
+    }
+}
+
+#[test]
+fn single_files_are_hidden_one_by_one() {
+    let h = Home::new("files");
+    for name in ["a.csv", "b.csv", "open.csv"] {
+        fs::write(h.path("proj").join(name), format!("{name}:{SECRET}")).unwrap();
+    }
+    let (a, b) = (h.path("proj/a.csv"), h.path("proj/b.csv"));
+    let hide = ["--no-net", "--hide", a.to_str().unwrap(), "--hide", b.to_str().unwrap()];
+    let o = h.sandboxed(&hide, "cat open.csv; cat a.csv b.csv; echo x > a.csv; rm -f b.csv; mv a.csv c.csv; ls");
+    let t = text(&o);
+    assert!(t.contains(&format!("open.csv:{SECRET}")), "{t}");
+    assert!(!t.contains(&format!("a.csv:{SECRET}")) && !t.contains(&format!("b.csv:{SECRET}")), "leaked: {t}");
+    assert_eq!(fs::read_to_string(&a).unwrap(), format!("a.csv:{SECRET}"));
+    assert!(b.exists() && !h.path("proj/c.csv").exists(), "{t}");
+}
+
+#[test]
+fn a_scratch_run_writes_its_private_tmpdir_and_nothing_else() {
+    let h = Home::new("scratch");
+    // Where wyatt-secrets puts it: inside the state directory, which is hidden.
+    let dir = h.path("state/scratch/one");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(h.path("state/labels"), SECRET).unwrap();
+    let script =
+        "echo ok > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"; python3 -c 'import tempfile; print(tempfile.mkstemp()[1])'
+                  echo x > new; echo y > ../new; cat ../state/labels; echo leak >&9; echo done";
+    let o = h.sandboxed(&["--no-net", "--scratch", dir.to_str().unwrap()], script);
+    let t = text(&o);
+    assert!(t.contains("ok\n") && t.contains("state/scratch/one/") && t.contains("done"), "{t}");
+    assert!(!t.contains(SECRET), "leaked: {t}");
+    assert!(!h.path("proj/new").exists() && !h.path("new").exists(), "a write survived: {t}");
+
+    let mut c = Command::new(env!("CARGO_BIN_EXE_wyatt"));
+    c.arg("exec").arg("--state").arg(h.path("state")).arg("--scratch").arg(h.path("proj")).args(["--", "true"]);
+    assert_eq!(h.run(c).status.code(), Some(125), "a scratch directory with files in it was accepted");
 }
