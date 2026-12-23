@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cmd::init::EVENTS;
+use crate::cmd::codex;
 use crate::{paths, sandbox, secrets, term};
 
 const MANAGED_FIX: &str = "wyatt init claude --managed";
@@ -81,6 +82,8 @@ struct Report {
     project: String,
     exposed: bool,
     hook: Hook,
+    /// `null` if Codex is not on this machine.
+    codex: Option<codex::Status>,
     claude_sandbox: bool,
     findings: Vec<Finding>,
     secrets: Vec<File>,
@@ -95,6 +98,8 @@ struct Places {
     project: PathBuf,
     claude: PathBuf,
     managed: PathBuf,
+    codex: PathBuf,
+    codex_managed: PathBuf,
     config: PathBuf,
     env: Vec<String>,
 }
@@ -109,6 +114,8 @@ pub fn run(project: &Path, json: bool) -> anyhow::Result<bool> {
         claude,
         managed: paths::managed_settings().parent().map(PathBuf::from).unwrap_or_default(),
         config: paths::config_dir(),
+        codex: codex::home(),
+        codex_managed: codex::managed_hooks(),
         env: env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect(),
         home,
     };
@@ -356,7 +363,14 @@ fn report(p: &Places) -> anyhow::Result<Report> {
     } else {
         hook(&user, &managed_files, user_off, p)
     };
-    let protected = hook.complete;
+    let (codex, codex_problems) = codex::status(&p.codex, &p.codex_managed, &p.project).unzip();
+    // Someone who only uses Codex needs no Claude hook.
+    let codex_only = !p.claude.exists() && codex.as_ref().is_some_and(|c| c.complete);
+    let protected = hook.complete || codex_only;
+    for (worst, title, fix) in codex_problems.into_iter().flatten() {
+        let severity = if worst { Severity::High } else { Severity::Medium };
+        findings.push(Finding { severity, title: clean(&title), fix });
+    }
 
     let project_hooks = project_settings(p, &project, hook.managed, &mut findings);
     if managed_off || user.1["disableAllHooks"] == true {
@@ -415,6 +429,7 @@ fn report(p: &Places) -> anyhow::Result<Report> {
         project: short(&p.project, &p.home),
         exposed: findings.iter().any(|f| f.severity <= Severity::Medium),
         hook,
+        codex,
         claude_sandbox: sandbox_on.unwrap_or(false),
         findings,
         secrets,
@@ -440,9 +455,13 @@ fn render(r: &Report) -> String {
         (false, true) => term::red(&format!("incomplete, missing {}", r.hook.missing.join(", "))),
         (false, false) => term::red("not installed"),
     };
+    let codex = r.codex.as_ref().map_or(String::new(), |c| {
+        let state = if c.complete { term::green("on") } else { term::red("off") };
+        format!("Codex hook: {state}\n")
+    });
     let sandbox = if r.claude_sandbox { "on" } else { "off" };
     let mut out =
-        format!("{} {}\nWyatt hook: {hook}\nClaude sandbox: {sandbox}\n", term::bold("wyatt scan"), r.project);
+        format!("{} {}\nWyatt hook: {hook}\n{codex}Claude sandbox: {sandbox}\n", term::bold("wyatt scan"), r.project);
 
     for f in &r.findings {
         let tag = match f.severity {
@@ -512,6 +531,8 @@ mod tests {
             project: home.join("proj"),
             claude: home.join(".claude"),
             managed: home.join("etc"),
+            codex: home.join(".codex"),
+            codex_managed: home.join("etc/codex-hooks.json"),
             config: home.join("config"),
             env: Vec::new(),
             home,
