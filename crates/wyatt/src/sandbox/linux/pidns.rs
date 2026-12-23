@@ -75,8 +75,10 @@ fn end_like(status: libc::c_int) -> ! {
 
 /// Splits into the three processes. Returns only in the one that runs the
 /// command, which the caller must already have put in a new PID namespace.
-/// Without a scratch directory background processes live on after the command.
-pub fn enter(scratch: Option<File>) -> io::Result<()> {
+/// Without a scratch directory or `sealed` background processes live on after
+/// the command.
+pub fn enter(scratch: Option<File>, sealed: bool) -> io::Result<()> {
+    let linger = scratch.is_none() && !sealed;
     let mut ends: [RawFd; 2] = [0; 2];
     // SAFETY: pipe2 fills the two descriptors, which we then own.
     let (read, write) = unsafe {
@@ -86,20 +88,20 @@ pub fn enter(scratch: Option<File>) -> io::Result<()> {
     match fork()? {
         0 => {
             drop(read);
-            init(write, scratch.is_none())
+            init(write, linger)
         }
         pid => {
             drop(write);
-            report(pid, read, scratch)
+            report(pid, read, scratch, linger)
         }
     }
 }
 
-fn report(init: libc::pid_t, mut read: File, scratch: Option<File>) -> ! {
+fn report(init: libc::pid_t, mut read: File, scratch: Option<File>, linger: bool) -> ! {
     forward_signals(init);
     let mut status = [0; 4];
     let result = read.read_exact(&mut status).ok().map(|()| libc::c_int::from_ne_bytes(status));
-    if let (Some(status), None) = (result, &scratch) {
+    if let (Some(status), true) = (result, linger) {
         end_like(status);
     }
     // PID 1 can be waited for only once everything in it is dead.
