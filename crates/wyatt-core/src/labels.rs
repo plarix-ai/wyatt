@@ -296,6 +296,12 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     TOKEN.find_iter(text).map(|m| m.as_str().to_lowercase())
 }
 
+/// Lower case that keeps every byte position, so that a match in the result is a
+/// match at the same place in `text`. Turkish names need more than ASCII here.
+fn fold(text: &str) -> String {
+    text.chars().map(|c| c.to_lowercase().next().filter(|low| low.len_utf8() == c.len_utf8()).unwrap_or(c)).collect()
+}
+
 /// Whether nothing that belongs to the same word touches `text[start..end]`.
 fn stands_alone(text: &str, start: usize, end: usize) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -326,7 +332,7 @@ impl Masker {
     pub fn new(cells: &Cells, vault: &Vault) -> Masker {
         let mut found: BTreeMap<String, (String, Reach)> = BTreeMap::new();
         let mut put = |value: &str, kind: &str, reach: Reach| {
-            let slot = found.entry(value.to_lowercase()).or_insert_with(|| (kind.into(), reach));
+            let slot = found.entry(fold(value)).or_insert_with(|| (kind.into(), reach));
             slot.1 = slot.1.min(reach);
         };
         for (value, column) in &cells.values {
@@ -346,7 +352,6 @@ impl Masker {
         }
         let finder = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
-            .ascii_case_insensitive(true)
             .build(found.keys())
             .expect("a list that fits in memory");
         Masker {
@@ -408,12 +413,12 @@ impl Masker {
         let hit = |m: &aho_corasick::Match| {
             self.known[m.pattern().as_usize()].1 <= place && stands_alone(text, m.start(), m.end())
         };
-        if !self.finder.find_iter(text).any(|m| hit(&m)) {
+        if !self.finder.find_iter(&fold(text)).any(|m| hit(&m)) {
             return Cow::Borrowed(text);
         }
         Cow::Owned(outside_labels(vault, text, |vault, part, out| {
             let mut from = 0;
-            for m in self.finder.find_iter(part) {
+            for m in self.finder.find_iter(&fold(part)) {
                 let (kind, reach) = &self.known[m.pattern().as_usize()];
                 if *reach > place || !stands_alone(part, m.start(), m.end()) {
                     continue;
