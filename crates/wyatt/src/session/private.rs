@@ -355,20 +355,6 @@ fn settle(state_dir: &Path, job: &Job, scratch: &Path, table: bool) -> anyhow::R
     stop_networked(&state, state_dir, &job.session)
 }
 
-extern "C" fn outlive(_: libc::c_int) {}
-
-/// The files a command wrote must be hidden even when the agent interrupts it.
-/// The command itself still gets the signal.
-fn outlive_signals() {
-    let handler = outlive as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT, libc::SIGPIPE] {
-        // SAFETY: the handler does nothing.
-        unsafe {
-            libc::signal(signal, handler);
-        }
-    }
-}
-
 /// `wyatt hook private`: the outside half of a private command.
 pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow::Result<u8> {
     let text = fs::read(job).context("reading the job")?;
@@ -405,11 +391,15 @@ pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow
 
     let real = live.vault.reveal(&job.command, labels::in_shell).into_owned();
     let scratch = Scratch::new(state_dir)?;
-    let mut command = scratch.take_writes(command)?;
+    let mut command = command.to_vec();
+    // After `exec`, which the hook wrote as the second word.
+    if command.get(1).is_none_or(|a| a != "exec") {
+        bail!("not a `wyatt exec` command");
+    }
+    command.splice(2..2, ["--scratch".into(), scratch.dir.clone().into()]);
     let setup = "export TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1\n";
     command.extend(["bash".into(), "-c".into(), script(&format!("{setup}{real}"), false).into()]);
 
-    outlive_signals();
     let live = Arc::new(Mutex::new(live));
     let code = run_cleaned(
         &command,
