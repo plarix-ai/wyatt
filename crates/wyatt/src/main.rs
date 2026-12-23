@@ -205,11 +205,18 @@ enum HookCmd {
     Codex,
     /// Answer one event of any agent, in Wyatt's own JSON (docs/ADAPTERS.md).
     Json,
-    /// Run a wyatt-secrets command: throw its writes away and redact the env
-    /// values from its output.
-    Secrets {
+    /// Run a sandboxed command and clean what it prints.
+    Clean {
         #[arg(long)]
         state: PathBuf,
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        session: String,
+        /// A wyatt-secrets command: everything it writes is thrown away.
+        #[arg(long)]
+        throw_away: bool,
+        /// Env file whose values are cut from the output.
         #[arg(long)]
         env_file: Vec<PathBuf>,
         #[arg(last = true, required = true)]
@@ -361,8 +368,8 @@ fn main() -> ExitCode {
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
         Cmd::Hook { cmd: HookCmd::Codex } => Ok(ExitCode::from(cmd::adapter::codex_hook())),
         Cmd::Hook { cmd: HookCmd::Json } => Ok(ExitCode::from(cmd::adapter::json_hook())),
-        Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
-            session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
+        Cmd::Hook { cmd: HookCmd::Clean { state, project, session, throw_away, env_file, command } } => {
+            session::clean_run(&state, &project, &session, throw_away, &env_file, &command).map(ExitCode::from)
         }
         Cmd::Hook { cmd: HookCmd::Private { state, job, command } } => {
             session::private_run(&state, &job, &command).map(ExitCode::from)
