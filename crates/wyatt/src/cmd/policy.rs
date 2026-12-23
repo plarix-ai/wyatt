@@ -247,4 +247,11 @@ rules:
             case("{ name: d, tool: Bash, now: '2026-11-23T12:00:00Z', expect: approve, rule: night }").unwrap_err();
         assert_eq!(err, "expected approve, got allow; expected rule night, got none");
     }
+
+    #[test]
+    fn the_shipped_example_passes_its_own_tests() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/claude-code");
+        assert!(test(None, &[dir.join("tests.yaml")], None).unwrap());
+        assert!(lint(&dir.join("policy.yaml"), false, true).unwrap());
+    }
 }
