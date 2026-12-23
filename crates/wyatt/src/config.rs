@@ -49,7 +49,7 @@ impl Config {
         named && !self.is_hidden(path)
     }
 
-    fn is_hidden(&self, path: &Path) -> bool {
+    pub fn is_hidden(&self, path: &Path) -> bool {
         let by_config = self.hide.iter().any(|h| h.covers(path)) && !self.show.iter().any(|s| s.covers(path));
         by_config || self.ignored.covers(path)
     }
