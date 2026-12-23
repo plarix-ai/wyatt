@@ -81,6 +81,7 @@ pub fn take(state: &Path, id: &str) -> io::Result<(Spec, Vec<String>)> {
     let bytes = fs::read(&path)?;
     fs::remove_file(&path)?;
     let s: Stored = serde_json::from_slice(&bytes)?;
-    let spec = Spec { hide: unpack(s.hide), protect: unpack(s.protect), write: unpack(s.write), net: s.net };
+    let spec =
+        Spec { hide: unpack(s.hide), protect: unpack(s.protect), write: unpack(s.write), net: s.net, scratch: None };
     Ok((spec, s.keep_env))
 }

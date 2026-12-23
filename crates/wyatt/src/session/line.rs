@@ -6,21 +6,21 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use wyatt_core::dlp::{Dlp, Findings};
 
 use super::{Secrets, Turn, dlp};
-use crate::config::{self, Config, SKIP_DIRS};
+use crate::config::Config;
 use crate::guard::Run;
-use crate::state::{self, SECRET, State};
-use crate::{agents, broker, paths, sandbox, spec};
+use crate::state::SECRET;
+use crate::{agents, paths, sandbox, spec};
 
 impl Turn {
     /// Where a sandboxed command may write.
@@ -106,18 +106,9 @@ impl Turn {
         if let Some(results) = &self.ctx.own_output {
             hide = open_up(hide, results)?;
         }
-        let mut keep_env = config.keep_env.clone();
+        let keep_env = config.keep_env.clone();
         let mut net = !self.session.has(SECRET);
         let mut env_files = Vec::new();
-        let brokered = match run {
-            Run::Brokered => broker::parse_in(command, &self.home, &self.ctx.cwd),
-            _ => None,
-        };
-        if let Some(b) = &brokered {
-            let show: Vec<PathBuf> = b.show.iter().map(|s| paths::canonical(s)).collect();
-            hide.retain(|h| !show.iter().any(|s| h.starts_with(s)));
-            keep_env.extend(["SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN"].map(String::from));
-        }
         if matches!(run, Run::Secrets(_)) {
             net = false;
             let is_env = |p: &Path| {
@@ -130,12 +121,13 @@ impl Turn {
 
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
         let protect = existing(self.protected(&writable)?);
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net };
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.into()]);
-        if let Some(b) = brokered {
-            args.extend(brokered_tail(b, command));
+        if *run == Run::Brokered {
+            // Exec takes the line as one word and checks it again inside.
+            args.extend(["--brokered".into(), "--".into(), command.into()]);
             return Ok(shell_line(&args));
         }
         args.push("--".into());
@@ -147,7 +139,6 @@ impl Turn {
         if matches!(run, Run::Secrets(_)) {
             let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "secrets".into()];
             outer.extend(["--state".into(), self.state_dir.clone().into()]);
-            outer.extend(["--project".into(), self.project.clone().into()]);
             for f in env_files {
                 outer.extend(["--env-file".into(), f.into()]);
             }
@@ -157,11 +148,6 @@ impl Turn {
         }
         Ok(carry_directory(&shell_line(&args), &self.state_dir.join("tmp")))
     }
-}
-
-/// How a brokered command enters `wyatt exec`. No secret goes into it.
-fn brokered_tail(brokered: broker::Brokered, _command: &str) -> Vec<OsString> {
-    std::iter::once("--".to_string()).chain(brokered.argv).map(OsString::from).collect()
 }
 
 /// Makes `keep` readable inside a hidden directory: hides what lies next to the
@@ -283,31 +269,49 @@ fn pipe(from: impl Read + Send + 'static, to_stderr: bool, dlp: Arc<Dlp>, done: 
     });
 }
 
-/// Files changed since `start` that now hold one of the values.
-fn written_with_values(root: &Path, values: &[String], start: SystemTime) -> io::Result<Vec<PathBuf>> {
-    let since = start.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let mut out = Vec::new();
-    config::walk(root, &mut |path, _| {
-        let changed =
-            fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.ctime() >= since - 1 && m.len() < 4 << 20);
-        let holds = |b: Vec<u8>| {
-            let text = String::from_utf8_lossy(&b);
-            values.iter().any(|v| text.contains(v.as_str()))
-        };
-        if changed && fs::read(path).is_ok_and(holds) {
-            out.push(path.to_path_buf());
+/// A directory for the writes of one command, removed with all of them.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(state: &Path) -> anyhow::Result<Scratch> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let dir = state.join("scratch").join(hex::encode(bytes));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).context("making the scratch directory")?;
+        Ok(Scratch(dir))
+    }
+}
+
+/// An overlay leaves directories nobody may open, even their owner.
+fn open_all(dir: &Path) {
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            open_all(&entry.path());
         }
-        true
-    })?;
-    Ok(out)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        open_all(&self.0);
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("wyatt: could not delete {}: {e}", self.0.display());
+        }
+    }
 }
 
 /// `wyatt hook secrets`: the outside half of a `wyatt-secrets` command.
-pub fn secrets_run(state: &Path, project: &Path, env_files: &[PathBuf], command: &[OsString]) -> anyhow::Result<u8> {
+pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) -> anyhow::Result<u8> {
     let plain = dlp()?;
     let values = env_values(env_files, &plain)?;
-    let state = State::open(state)?;
-    let start = SystemTime::now();
+    let scratch = Scratch::new(state)?;
+    let mut command = command.to_vec();
+    // After `exec`, which the hook wrote as the second word.
+    if command.get(1).is_none_or(|a| a != "exec") {
+        anyhow::bail!("not a `wyatt exec` command");
+    }
+    command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::piped())
@@ -322,16 +326,6 @@ pub fn secrets_run(state: &Path, project: &Path, env_files: &[PathBuf], command:
     // A process left running keeps the pipes open; do not wait for it.
     for _ in 0..2 {
         let _ = finished.recv_timeout(Duration::from_millis(500));
-    }
-    let mut leaked = written_with_values(project, &values, start)?;
-    leaked.retain(|p| !env_files.contains(p) && !p.iter().any(|c| SKIP_DIRS.iter().any(|d| c == *d)));
-    if !leaked.is_empty() {
-        state.update_ledger(|l| {
-            for file in &leaked {
-                let labels = l.entry(file.to_string_lossy().into_owned()).or_default();
-                state::add(labels, SECRET, "a wyatt-secrets command wrote an env value into it");
-            }
-        })?;
     }
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
 }

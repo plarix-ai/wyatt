@@ -21,14 +21,14 @@ A session collects labels. They never go away unless a person runs `wyatt trust`
 | `untrusted` | it used WebFetch or WebSearch, got output from an MCP server that is not listed as trusted, ran a command that downloads content (`curl`, `wget`, `git clone/fetch/pull`, `gh`), or read a file labelled `untrusted` | `wyatt-secrets` commands are refused. Memory files are read-only for Bash, and one written with Write or Edit is labelled `untrusted` in the ledger |
 | `secret` | it ran a `wyatt-secrets` command, or a high-confidence secret showed up in tool output | nothing leaves: Bash has no network, and WebFetch, WebSearch, brokered commands and MCP tools are denied |
 
-Files carry labels too, in a ledger. A file labelled `secret` is hidden like any other secret. Ordinary source files are never labelled `untrusted`, only memory files: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.claude/` (commands, skills, agents, rules) and Claude's own memory directory. Labelling every file a tainted session edits would soon label the whole project.
+Memory files carry labels too, in a ledger. Ordinary source files are never labelled, only memory files: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.claude/` (commands, skills, agents, rules) and Claude's own memory directory. Labelling every file a tainted session edits would soon label the whole project.
 
 ## What happens to each tool
 
 | Tool | Decision |
 |---|---|
 | Bash | Rewritten with `updatedInput` to run under `wyatt exec`. Secrets are hidden, writes go to the project, temp and package caches only, agent settings and `.git/hooks`, `.git/config` are read-only. The working directory carries over to the next call |
-| Bash, `wyatt-secrets <command>` | For tests and dev servers that need `.env`. The project's env files are visible, everything else stays hidden, the network is cut, and their values are redacted from the output. The session becomes `secret`, and files the command changed are labelled `secret` if they contain one of the values |
+| Bash, `wyatt-secrets <command>` | For tests and dev servers that need `.env`. The project's env files are visible, everything else stays hidden, the network is cut, and their secret values are redacted from the output. Everything the command writes goes to a private layer that is thrown away, and its processes are killed when it ends. The session becomes `secret` |
 | Bash, one simple `git push`, `gh pr create` and so on | Brokered: run with the git or GitHub credential visible, hardening flags added, project hooks off. Everything not on the fixed list runs in the normal sandbox |
 | Read, Edit, Write, NotebookEdit | Denied on a secret path. Edit and Write are also denied on agent settings, hooks, shell startup files and Wyatt's files |
 | Grep | Denied when the searched tree holds a secret file, with a hint to use `rg` in Bash, where secrets are hidden |
@@ -57,7 +57,9 @@ The agent can neither read nor write any of these.
 | `broker.rs` | which `git` and `gh` commands may use a credential |
 | `state.rs` | session labels and the file ledger, under a file lock |
 | `guard.rs` | the table above |
-| `cmd/hook.rs` | Claude Code's JSON in and out |
+| `session.rs`, `session/` | one event of any agent: labels, sandbox line, redaction, audit |
+| `agents.rs` | each agent's settings and memory files |
+| `cmd/hook.rs`, `cmd/hook/` | one thin adapter per agent: its JSON in and out |
 | `cmd/init.rs` | install and uninstall |
 | `cmd/scan.rs` | the exposure report |
 | `cmd/labels.rs` | `wyatt labels`, `wyatt trust` |

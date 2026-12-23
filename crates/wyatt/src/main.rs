@@ -107,6 +107,14 @@ enum Cmd {
         /// Take the lists from a spec the hook wrote, instead of the flags.
         #[arg(long, conflicts_with_all = ["hide", "protect", "write", "no_net", "keep_env"])]
         spec: Option<String>,
+        /// The command is one string, a simple `git` or `gh` command that may
+        /// use its credential. Checked again inside the sandbox.
+        #[arg(long)]
+        brokered: bool,
+        /// Throw away everything the command writes. DIR is an empty private
+        /// directory to keep the changes in; delete it afterwards.
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -158,13 +166,11 @@ enum Cmd {
 enum HookCmd {
     /// Answer one Claude Code hook event from standard input.
     ClaudeCode,
-    /// Run a wyatt-secrets command: redact the env values from its output and
-    /// label the files it wrote them to.
+    /// Run a wyatt-secrets command: throw its writes away and redact the env
+    /// values from its output.
     Secrets {
         #[arg(long)]
         state: PathBuf,
-        #[arg(long)]
-        project: PathBuf,
         #[arg(long)]
         env_file: Vec<PathBuf>,
         #[arg(last = true, required = true)]
@@ -249,14 +255,17 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
-        Cmd::Exec { hide, protect, write, no_net, keep_env, state, spec, command } => {
+        Cmd::Exec { hide, protect, write, no_net, keep_env, state, spec, brokered, scratch, command } => {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
                 Some(id) => spec::take(&state, &id),
-                None => Ok((sandbox::Spec { hide, protect, write, net: !no_net }, keep_env)),
+                None => Ok((sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
             };
             Ok(ExitCode::from(match loaded {
-                Ok((spec, keep_env)) => cmd::exec::run(&spec, &state, &keep_env, &command),
+                Ok((mut spec, keep_env)) => {
+                    spec.scratch = scratch;
+                    cmd::exec::run(spec, &state, &keep_env, &command, brokered)
+                }
                 Err(e) => {
                     eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e}");
                     125
@@ -264,8 +273,8 @@ fn main() -> ExitCode {
             }))
         }
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
-        Cmd::Hook { cmd: HookCmd::Secrets { state, project, env_file, command } } => {
-            session::secrets_run(&state, &project, &env_file, &command).map(ExitCode::from)
+        Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
+            session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
         }
         Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
             ok(cmd::init::install(settings, managed, dry_run))

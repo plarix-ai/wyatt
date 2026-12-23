@@ -415,7 +415,7 @@ fn a_secret_in_output_is_redacted_and_closes_the_way_out() {
 }
 
 #[test]
-fn wyatt_secrets_runs_with_the_env_file_and_keeps_it_in() {
+fn wyatt_secrets_runs_with_the_env_file_and_keeps_nothing() {
     let w = World::new("secrets");
     let (port, got) = listener();
     let command = format!(
@@ -427,9 +427,8 @@ fn wyatt_secrets_runs_with_the_env_file_and_keeps_it_in() {
     assert!(t.contains("key=[REDACTED:env_value]") && t.contains("no-net") && !t.contains(SECRET), "{t}");
     assert!(got.lock().unwrap().is_empty());
     assert!(w.labels()["sessions"]["s"]["secret"].is_object());
-    assert!(w.labels()["files"][w.proj("copy.txt")]["secret"].is_object(), "{}", w.labels());
-    let o = w.bash("next", "cat copy.txt");
-    assert!(!text(&o).contains(SECRET), "{}", text(&o));
+    assert!(!w.path("home/proj/copy.txt").exists(), "the write survived");
+    assert_eq!(fs::read_dir(w.path("state/scratch")).unwrap().count(), 0);
 }
 
 #[test]

@@ -28,7 +28,7 @@ use crate::{broker, clock, paths, secrets};
 
 const CONTEXT: &str = "Wyatt is on. Shell commands run in a sandbox where secret files such as .env and SSH keys \
     are hidden and writes go only to the project, temp and package caches. If a test or dev server needs the env \
-    files, run it as `wyatt-secrets <command>`: it has no network and their values are redacted. When Wyatt blocks \
+    files, run it as `wyatt-secrets <command>`: it has no network, their values are redacted and every file it writes is thrown away when it ends. When Wyatt blocks \
     something, do not work around it; tell the user.";
 
 const HOME_STARTUP: &[&str] = &[
@@ -169,13 +169,12 @@ impl Turn {
         config::load(&self.config_dir, &self.home, &self.project)
     }
 
-    fn secrets(&self, config: &Config, ledger: &Ledger) -> anyhow::Result<Secrets> {
+    fn secrets(&self, config: &Config) -> anyhow::Result<Secrets> {
         let mut hide: Vec<PathBuf> = secrets::find(&self.home, &self.project)
             .context("looking for secret files")?
             .into_iter()
             .map(|s| s.path)
             .collect();
-        hide.extend(ledger.iter().filter(|(_, l)| l.contains_key(SECRET)).map(|(p, _)| PathBuf::from(p)));
         for p in &config.hide {
             p.expand(&mut hide)?;
         }
@@ -315,7 +314,7 @@ impl Turn {
         let config = self.config()?;
         self.sweep()?;
         let ledger = self.state.ledger()?;
-        let secrets = self.secrets(&config, &ledger)?;
+        let secrets = self.secrets(&config)?;
         let facts = self.facts(call, &config, &ledger, &secrets)?;
         let decision = guard::decide(&call.kind, &call.input, &self.session, &config, &facts);
 

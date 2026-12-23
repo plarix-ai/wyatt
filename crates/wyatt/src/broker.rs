@@ -4,7 +4,14 @@
 //! or a repository controls may choose a program for it: the words come from a
 //! fixed list, the programs from fixed places, and the repository's own git
 //! config may hold only settings that cannot run anything.
+//!
+//! What the hook checked can change before git reads it, while the credential
+//! is visible. So the command is checked again inside `wyatt exec`, against
+//! copies in memory that no other process can reach: see `pinned`.
+
 #![allow(dead_code)]
+
+mod pinned;
 
 use std::env;
 use std::fs;
@@ -20,6 +27,8 @@ pub struct Brokered {
     pub argv: Vec<String>,
     /// Hidden paths this one command may read.
     pub show: Vec<std::path::PathBuf>,
+    /// Arguments that name a file to publish, counted from the end of `argv`.
+    bodies: Vec<usize>,
 }
 
 /// Returns `Some` only for one simple command from a fixed list. Anything with
@@ -34,15 +43,25 @@ pub fn parse(command: &str, home: &std::path::Path) -> Option<Brokered> {
 
 /// `parse` for a command that will run in `cwd`.
 pub fn parse_in(command: &str, home: &Path, cwd: &Path) -> Option<Brokered> {
+    parse_with(command, home, cwd, &[])
+}
+
+pub use pinned::prepare;
+
+/// `parse_in` for a git that reads the repository `repo` points it at.
+fn parse_with(command: &str, home: &Path, cwd: &Path, repo: &[(&str, PathBuf)]) -> Option<Brokered> {
     let cwd = fs::canonicalize(cwd).ok()?;
     let words = words(command)?;
     let (program, args) = words.split_first()?;
-    let config = Config::read(home, &cwd)?;
-    match program.as_str() {
+    let config = Config::read(home, &cwd, repo)?;
+    let mut brokered = match program.as_str() {
         "git" => git(args, home, &cwd, &config),
         "gh" => gh(args, home, &cwd),
         _ => None,
-    }
+    }?;
+    let settings = repo.iter().map(|(name, path)| format!("{name}={}", path.display()));
+    brokered.argv.splice(environment().len()..environment().len(), settings);
+    Some(brokered)
 }
 
 /// Splits one simple command the way the shell would. `None` for anything that
@@ -116,7 +135,8 @@ enum Takes {
 }
 
 struct Args {
-    flags: Vec<(String, String)>,
+    /// The flag, its value and which argument holds the value.
+    flags: Vec<(String, String, usize)>,
     plain: Vec<String>,
 }
 
@@ -130,8 +150,8 @@ fn sort_args(args: &[String], bare: &str, valued: &str, maybe: &str) -> Option<A
             .map(|(_, t)| t)
     };
     let mut out = Args { flags: Vec::new(), plain: Vec::new() };
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
+    let mut it = args.iter().enumerate();
+    while let Some((mut at, a)) = it.next() {
         if !a.starts_with('-') {
             out.plain.push(a.clone());
             continue;
@@ -143,10 +163,14 @@ fn sort_args(args: &[String], bare: &str, valued: &str, maybe: &str) -> Option<A
         let value = match (takes(flag)?, value) {
             (Takes::Nothing, None) | (Takes::Maybe, None) => String::new(),
             (Takes::Value | Takes::Maybe, Some(v)) => v.to_string(),
-            (Takes::Value, None) => it.next()?.clone(),
+            (Takes::Value, None) => {
+                let (next, value) = it.next()?;
+                at = next;
+                value.clone()
+            }
             (Takes::Nothing, Some(_)) => return None,
         };
-        out.flags.push((flag.to_string(), value));
+        out.flags.push((flag.to_string(), value, at));
     }
     Some(out)
 }
@@ -202,12 +226,13 @@ struct Config {
 impl Config {
     /// Asks git for every setting in force in `cwd`. `None` if git cannot say,
     /// or the repository sets something outside the list.
-    fn read(home: &Path, cwd: &Path) -> Option<Config> {
+    fn read(home: &Path, cwd: &Path, repo: &[(&str, PathBuf)]) -> Option<Config> {
         let mut c = Command::new(program("git", cwd, home)?);
         c.args(["config", "--list", "-z", "--show-scope"]).current_dir(cwd).env("HOME", home);
         for name in UNSET {
             c.env_remove(name);
         }
+        c.envs(repo.iter().map(|(name, path)| (name, path)));
         let out = c.output().ok()?;
         if !out.status.success() {
             return None;
@@ -304,6 +329,9 @@ const UNSET: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
     "GIT_EXEC_PATH",
     "GIT_PROXY_COMMAND",
+    // These would put the token or the request headers in the output.
+    "GIT_TRACE_REDACT",
+    "GH_DEBUG",
 ];
 
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -381,18 +409,14 @@ fn git(args: &[String], home: &Path, cwd: &Path, config: &Config) -> Option<Brok
             "--depth",
             "",
         )?,
+        // Only a fast-forward: a rebase keeps its list of commands in a file of
+        // the repository, which another process could add `exec` lines to.
         "pull" => sort_args(
             rest,
-            "-r --no-rebase --ff-only --ff --no-ff --autostash --no-autostash --no-edit --prune -p --tags --no-tags \
-             -q --quiet -v --verbose --progress",
+            "--ff-only --autostash --no-autostash --no-edit --prune -p --tags --no-tags -q --quiet -v --verbose \
+             --progress",
             "",
-            "--rebase",
-        )?,
-        "clone" => sort_args(
-            rest,
-            "--single-branch --no-single-branch --no-tags -q --quiet -v --verbose --progress",
-            "--depth --branch -b",
-            "--filter",
+            "",
         )?,
         "ls-remote" => sort_args(
             rest,
@@ -406,13 +430,6 @@ fn git(args: &[String], home: &Path, cwd: &Path, config: &Config) -> Option<Brok
     let target = parsed.plain.first();
     let named = |t: &String| remote_name(t) && config.remotes.contains(t);
     let url = match sub.as_str() {
-        "clone" => {
-            let url = target.filter(|t| safe_url(t))?;
-            if parsed.plain.len() > 2 {
-                return None;
-            }
-            Some(url.as_str())
-        }
         "ls-remote" => match target {
             Some(t) if safe_url(t) => Some(t.as_str()),
             Some(t) if !named(t) => return None,
@@ -443,8 +460,11 @@ fn git(args: &[String], home: &Path, cwd: &Path, config: &Config) -> Option<Brok
         argv.extend(["-c".into(), format!("{k}={v}")]);
     }
     argv.push(sub.clone());
+    if sub == "pull" {
+        argv.push("--ff-only".into());
+    }
     argv.extend(rest.iter().cloned());
-    Some(Brokered { argv, show })
+    Some(Brokered { argv, show, bodies: Vec::new() })
 }
 
 /// A branch or tag, or `from:to`. A leading `+` would force the push.
@@ -540,7 +560,7 @@ fn gh(args: &[String], home: &Path, cwd: &Path) -> Option<Brokered> {
     let name = format!("{group} {verb}");
     let (_, bare, valued) = GH.iter().find(|(n, _, _)| *n == name)?;
     let parsed = sort_args(rest, bare, &format!("{valued} --repo -R"), "")?;
-    for (flag, value) in &parsed.flags {
+    for (flag, value, _) in &parsed.flags {
         let ok = match flag.as_str() {
             "--body-file" | "-F" => plain_file(value, home, cwd),
             // `HOST/OWNER/REPO` would pick another server.
@@ -571,17 +591,26 @@ fn gh(args: &[String], home: &Path, cwd: &Path) -> Option<Brokered> {
     }
     argv.push(program("gh", cwd, home)?);
     argv.extend(args.iter().cloned());
-    Some(Brokered { argv, show: vec![gh_dir] })
+    let body = |(flag, _, at): &(String, String, usize)| {
+        // `at` counts from after the two command words.
+        matches!(flag.as_str(), "--body-file" | "-F").then(|| rest.len() - at)
+    };
+    let bodies = parsed.flags.iter().filter_map(body).collect();
+    Some(Brokered { argv, show: vec![gh_dir], bodies })
 }
 
 /// A file whose text may be published: inside the project or a temp directory,
 /// and not a secret.
 fn plain_file(value: &str, home: &Path, cwd: &Path) -> bool {
-    let Ok(real) = fs::canonicalize(cwd.join(value)) else { return false };
+    fs::canonicalize(cwd.join(value)).is_ok_and(|real| may_publish(&real, home, cwd))
+}
+
+/// `plain_file` for a path with every symlink resolved.
+fn may_publish(real: &Path, home: &Path, cwd: &Path) -> bool {
     let temp = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| "/tmp".into());
     real.is_file()
         && (real.starts_with(cwd) || real.starts_with(temp) || real.starts_with("/tmp"))
-        && secrets::classify(&real, home).is_none()
+        && secrets::classify(real, home).is_none()
         && !real.starts_with(gh_dir(home))
 }
 
@@ -658,10 +687,8 @@ mod tests {
             "git push origin --delete old",
             "  git fetch --all --prune\n",
             "git fetch --depth=1 origin main",
-            "git pull --rebase origin main",
+            "git pull origin main",
             "git pull --ff-only",
-            "git clone https://github.com/o/r.git",
-            "git clone --depth 1 -b main git@github.com:o/r.git dir",
             "git ls-remote --heads origin",
             "git ls-remote https://github.com/o/r",
             "gh pr create --title 'fix: a; b' --body \"it (works) | really > yes\"",
@@ -726,6 +753,10 @@ mod tests {
             "git fetch --upload-pack id origin",
             "git fetch ext::id",
             "git pull -s evil",
+            "git pull --rebase",
+            "git pull --no-ff origin main",
+            // Its new config could be swapped while git still reads it.
+            "git clone https://github.com/o/r.git",
             "git pull --recurse-submodules",
             "git clone ext::sh",
             "git clone 'ext::sh -c id'",
@@ -903,7 +934,7 @@ mod tests {
         let r = Repo::new("ssh");
         let ssh = r.home.join(".ssh");
         assert!(!r.parse("git push").unwrap().show.contains(&ssh));
-        assert!(r.parse("git clone git@github.com:o/r").unwrap().show.contains(&ssh));
+        assert!(r.parse("git ls-remote git@github.com:o/r").unwrap().show.contains(&ssh));
         assert_eq!(r.parse("gh pr list").unwrap().show, [gh_dir(&r.home)]);
         r.git(&["remote", "set-url", "origin", "ssh://git@example.invalid/o/r"]);
         assert!(r.parse("git push").unwrap().show.contains(&ssh));
@@ -962,8 +993,6 @@ mod tests {
             let o = r.run(&r.parse(c).unwrap());
             assert!(o.status.success(), "{c}: {}", String::from_utf8_lossy(&o.stderr));
         }
-        let o = r.run(&r.parse(&format!("git clone git://127.0.0.1:{}/remote.git copy", daemon.1)).unwrap());
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert!(!marker.exists(), "a repository hook ran with credentials visible");
     }
 
