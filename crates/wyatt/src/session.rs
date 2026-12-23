@@ -285,7 +285,9 @@ impl Turn {
         let mut facts = Facts::default();
         if call.kind == Kind::Shell {
             let command = guard::command(&call.input).unwrap_or_default();
-            facts.brokered = broker::parse_in(command, &self.home, &self.ctx.cwd).is_some();
+            // The broker pins programs in a private /dev/shm, which only Linux has.
+            facts.brokered =
+                cfg!(target_os = "linux") && broker::parse_in(command, &self.home, &self.ctx.cwd).is_some();
             let mentions = |p: &&&Path| {
                 let relative = p.strip_prefix(&self.project).unwrap_or(p);
                 command.contains(&*relative.to_string_lossy())

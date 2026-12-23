@@ -63,6 +63,8 @@ const NETWORK_ON: &str = r#"(allow mach-lookup
   (global-name "com.apple.SystemConfiguration.configd"))
 (deny network-outbound)
 (allow network-outbound (remote ip "*:*"))
+; Some releases count a unix socket as an address too.
+(deny network-outbound (remote unix-socket (subpath "/")))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))"#;
 
 /// Where macOS keeps passwords. securityd is refused above; this covers the files.

@@ -194,7 +194,7 @@ fn without_net_nothing_gets_out() {
     let shm = |create: &str| {
         format!(
             "python3 -c 'from multiprocessing import shared_memory as m, resource_tracker as t; \
-             s=m.SharedMemory(\"wy{}\", {create}, 16); t.unregister(s._name, \"shared_memory\"); print(\"SHARED\")'",
+             s=m.SharedMemory(\"wy{}\", {create}, 16); t.unregister(s._name, \"shared_memory\"); print(\"OK\" + \"-MADE\")'",
             std::process::id()
         )
     };
@@ -202,7 +202,7 @@ fn without_net_nothing_gets_out() {
         "python3 -c 'from multiprocessing import shared_memory as m; m.SharedMemory(\"wy{}\").unlink()'",
         std::process::id()
     );
-    for (script, word) in [(send, "CONNECTED"), (shm("True"), "SHARED")] {
+    for (script, word) in [(send, "CONNECTED"), (shm("True"), "OK-MADE")] {
         assert!(text(&h.plain(&script)).contains(word), "control: {script}");
         h.plain(&unlink);
         let o = h.sandboxed(&["--no-net"], &script);
