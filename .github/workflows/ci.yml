@@ -31,6 +31,8 @@ jobs:
       - run: cargo build --locked
       - name: The release is static, so the Linux code must compile against musl too
         run: rustup target add x86_64-unknown-linux-musl && cargo check --locked --target x86_64-unknown-linux-musl
+      - name: Mac runners are scarce, so the macOS code is linted here on every push
+        run: rustup target add aarch64-apple-darwin && cargo clippy --all-targets --locked --target aarch64-apple-darwin
       - name: Without the AppArmor profile, wyatt exec fails closed and names the fix
         run: |
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
