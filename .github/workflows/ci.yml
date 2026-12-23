@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, v1-next]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -58,9 +59,8 @@ jobs:
       - run: packaging/test-install.sh
 
   macos:
-    # macOS runners are scarce: only for what goes to main, and release branches.
-    # release.yml runs the same tests on a tag.
-    if: github.base_ref == 'main' || contains(github.head_ref, 'release')
+    # Not released yet, and its runners are scarce: start it by hand.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

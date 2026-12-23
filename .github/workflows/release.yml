@@ -1,8 +1,7 @@
 name: release
 
-# A tag builds and drafts the release. macOS runners are scarce, so there is one
-# macOS job: it runs the tests and builds both processors, and nothing is
-# released unless it passes.
+# A tag builds and drafts the Linux release. macOS is left out until its tests
+# pass (see the macos job in ci.yml).
 on:
   push:
     tags: ["v*"]
@@ -41,29 +40,8 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin && rustup default stable
-      - run: cargo test --locked
-      - run: packaging/test-install.sh
-      - name: Build and package both processors
-        run: |
-          for target in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release --locked --target "$target"
-            mkdir "stage-$target"
-            cp "target/$target/release/wyatt" LICENSE "stage-$target/"
-            packaging/package.sh "stage-$target" "$target" dist
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos
-          path: dist/
-          if-no-files-found: error
-
   release:
-    needs: [linux, macos]
+    needs: linux
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the draft release

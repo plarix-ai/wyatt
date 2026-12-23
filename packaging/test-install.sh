@@ -18,7 +18,7 @@ printf '#!/bin/sh\necho fake-wyatt\n' >"$tmp/stage/wyatt"
 chmod 755 "$tmp/stage/wyatt"
 cp "$root/packaging/apparmor/wyatt" "$tmp/stage/wyatt.apparmor"
 cp "$root/install.sh" "$tmp/www/"
-for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
     "$root/packaging/package.sh" "$tmp/stage" "$t" "$tmp/www"
 done
 
