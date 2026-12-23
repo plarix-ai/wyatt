@@ -60,3 +60,20 @@ pub fn redactor(data: &[u8]) {
     let out = dlp.redact_str(&input, &mut found);
     assert!(!out.contains(secret), "{secret} survived");
 }
+
+/// A table and a text, split at the first zero byte: masked text comes back
+/// exactly, whatever is in it.
+pub fn labels(data: &[u8]) {
+    use wyatt_core::labels::{Cells, Form, Masker, Seen, Vault, as_is};
+
+    let input = String::from_utf8_lossy(data);
+    let (table, text) = input.split_once('\0').unwrap_or((&input, &input));
+    let mut cells = Cells::default();
+    cells.read("t.csv", table);
+    let masker = Masker::new(&cells, &Vault::default());
+    for form in [Form::Table, Form::Text] {
+        let mut vault = Vault::default();
+        let out = masker.mask_output(&mut vault, text, form, &Seen::default());
+        assert_eq!(vault.reveal(&out, as_is), text, "{out:?}");
+    }
+}
