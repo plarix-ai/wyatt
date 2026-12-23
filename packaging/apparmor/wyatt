@@ -1,0 +1,29 @@
+# Ubuntu 23.10 and later lets only programs with a profile create user
+# namespaces, which `wyatt exec` needs. This grants `userns` and restricts
+# nothing else. Install it once:
+#
+#   sudo install -m 644 wyatt /etc/apparmor.d/wyatt
+#   sudo apparmor_parser -r /etc/apparmor.d/wyatt
+#
+# A command run by `wyatt exec` cannot make further user namespaces and has no
+# capabilities inside Wyatt's own, unless it was started as root.
+#
+# What remains open once this is loaded:
+# - ~/.local/bin is yours to write, so any program running as you can put its
+#   own binary there and get a user namespace with every capability inside it.
+#   With wyatt only in /usr/local/bin you can delete the ~/.local/bin path
+#   below and close that.
+# - `aa-exec -p wyatt` switches into this profile without the binary, as with
+#   every "unconfined" profile Ubuntu itself ships.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+# Where install.sh and a system wide install put the binary.
+@{wyatt_bin} = /usr/local/bin/wyatt @{HOME}/.local/bin/wyatt
+
+profile wyatt @{wyatt_bin} flags=(unconfined) {
+  userns,
+
+  include if exists <local/wyatt>
+}

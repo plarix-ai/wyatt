@@ -177,8 +177,8 @@ fn pins(paths: &[&PathBuf], write: &[PathBuf]) -> io::Result<(BTreeSet<PathBuf>,
 }
 
 /// A hard link is a second name no mount over the first one covers. Every name
-/// of a hidden or protected file must be in the list, or nothing runs.
-fn refuse_hard_links(paths: &[&PathBuf]) -> io::Result<()> {
+/// of a hidden file must be in the list, or nothing runs.
+fn refuse_hard_links(paths: &[PathBuf]) -> io::Result<()> {
     let mut seen: HashMap<(u64, u64), (u64, u64, PathBuf)> = HashMap::new();
     let mut note = |p: PathBuf, m: fs::Metadata| {
         if m.is_file() && m.nlink() > 1 {
@@ -188,7 +188,7 @@ fn refuse_hard_links(paths: &[&PathBuf]) -> io::Result<()> {
     for p in paths {
         let m = fs::metadata(p).map_err(ctx(p.display()))?;
         if !m.is_dir() {
-            note((*p).clone(), m);
+            note(p.clone(), m);
             continue;
         }
         // One level: the key files of ~/.ssh, ~/.aws and the like.
@@ -249,6 +249,7 @@ fn new_namespaces(net: bool) -> io::Result<()> {
     fs::write("/proc/self/setgroups", "deny").map_err(ctx("setgroups"))?;
     fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).map_err(ctx("uid_map"))?;
     fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).map_err(ctx("gid_map"))?;
+    super::forbid_nested_userns()?;
     mount(Path::new("none"), Path::new("/"), "", libc::MS_REC | libc::MS_PRIVATE, "").map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -268,7 +269,7 @@ fn loopback_up() -> io::Result<()> {
         req.ifr_name[0] = b'l' as libc::c_char;
         req.ifr_name[1] = b'o' as libc::c_char;
         req.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
-        cvt(libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, &req).into()).map(drop)
+        cvt(libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS as _, &req).into()).map(drop)
     }
 }
 
@@ -364,7 +365,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         return Err(io::Error::other(msg));
     }
     let (pinned, links) = pins(&given, &write)?;
-    refuse_hard_links(&hidden.iter().chain(&protect).collect::<Vec<_>>())?;
+    refuse_hard_links(&hidden)?;
 
     new_namespaces(spec.net)?;
     if !spec.net {

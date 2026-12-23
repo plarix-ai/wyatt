@@ -5,7 +5,6 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 
 use crate::sandbox::{self, Spec};
 
@@ -17,12 +16,13 @@ const NOT_FOUND: u8 = 127;
 /// Only returns if the command could not be started.
 pub fn run(spec: &Spec, state: &Path, keep_env: &[String], command: &[OsString]) -> u8 {
     let ready = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state);
-    if let Err(e) = ready.and_then(|()| sandbox::enter(spec, state)) {
-        eprintln!("wyatt: the sandbox could not be set up, so the command did not run: {e}");
-        return SETUP_FAILED;
-    }
-    let mut c = Command::new(&command[0]);
-    c.args(&command[1..]);
+    let mut c = match ready.and_then(|()| sandbox::confine(spec, state, command)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wyatt: the sandbox could not be set up, so the command did not run: {e}");
+            return SETUP_FAILED;
+        }
+    };
     for (name, _) in std::env::vars_os() {
         let n = name.to_string_lossy();
         if sandbox::is_secret_env(&n) && !keep_env.iter().any(|k| *k == n) {
