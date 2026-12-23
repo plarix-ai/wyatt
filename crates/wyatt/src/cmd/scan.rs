@@ -15,8 +15,8 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cmd::init::EVENTS;
 use crate::cmd::codex;
+use crate::cmd::init::EVENTS;
 use crate::{paths, sandbox, secrets, term};
 
 const MANAGED_FIX: &str = "wyatt init claude --managed";

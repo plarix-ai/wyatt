@@ -376,7 +376,14 @@ fn need_root(path: &Path, managed: bool, dry_run: bool, verb: &str) -> anyhow::R
 }
 
 /// Compares, shows or writes the change. Returns false if there is none.
-pub(crate) fn apply(path: &Path, old: &str, before: &Json, after: &Json, managed: bool, dry_run: bool) -> anyhow::Result<bool> {
+pub(crate) fn apply(
+    path: &Path,
+    old: &str,
+    before: &Json,
+    after: &Json,
+    managed: bool,
+    dry_run: bool,
+) -> anyhow::Result<bool> {
     if before == after {
         return Ok(false);
     }

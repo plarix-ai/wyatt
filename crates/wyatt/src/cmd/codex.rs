@@ -85,7 +85,11 @@ fn hooks_path(settings: Option<PathBuf>, managed: bool) -> PathBuf {
 fn need_root(path: &Path, managed: bool, dry_run: bool, verb: &str) -> anyhow::Result<()> {
     if managed && !dry_run && path == managed_hooks() && !init::root() {
         let exe = env::current_exe()?;
-        bail!("{} needs root, so nothing was written. Run:\n  sudo {} {verb} codex --managed", path.display(), exe.display());
+        bail!(
+            "{} needs root, so nothing was written. Run:\n  sudo {} {verb} codex --managed",
+            path.display(),
+            exe.display()
+        );
     }
     Ok(())
 }
