@@ -9,6 +9,7 @@ Private files: the agent can use them, the model sees labels. Claude Code on Lin
 - Files such a command writes get the real values and become private.
 - The screen shows the values; the model and the transcript keep the labels.
 - A typed prompt that holds a known value is blocked, with a labeled version to send.
+- A private text shows common English words only. Names and numbers that no table lists are labeled too, and neighbouring name words are one label. A file a private command changed stays public if the model could read all of it in the output anyway. The word list is about 350 KB, from SCOWL (see `crates/wyatt-core/words`).
 - New commands: `wyatt show`, `wyatt label`, `wyatt private add`.
 - `wyatt scan` names the ignore files of other tools and how to turn one into `.agentignore`.
 - A demo with fake customers: [demo/private](demo/private/README.md).

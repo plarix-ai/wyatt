@@ -28,6 +28,7 @@ jan feb mar apr jun jul aug sep sept oct nov dec
 usd eur gbp try chf jpy cny cad aud inr rub
 from to subject re fwd cc bcc http https www com org net html
 i mr mrs ms dr ok pm etc inc ltd id url best regards
+website browser username spam backup laptop laptops online login
 """.split()
 
 

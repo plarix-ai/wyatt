@@ -2274,6 +2274,7 @@ backtrack
 backtracked
 backtracking
 backtracks
+backup
 backward
 backwards
 backwoods
@@ -4084,6 +4085,7 @@ browns
 brows
 browse
 browsed
+browser
 browses
 browsing
 bruise
@@ -19534,6 +19536,8 @@ lapse
 lapsed
 lapses
 lapsing
+laptop
+laptops
 larcenies
 larceny
 lard
@@ -20293,6 +20297,7 @@ logic
 logical
 logically
 logician
+login
 logo
 logs
 loin
@@ -23454,6 +23459,7 @@ oneself
 ongoing
 onion
 onions
+online
 onlooker
 onlookers
 only
@@ -32486,6 +32492,7 @@ spaded
 spades
 spading
 spaghetti
+spam
 span
 spangle
 spangled
@@ -37299,6 +37306,7 @@ useless
 uselessly
 uselessness
 user
+username
 users
 uses
 usher
@@ -38250,6 +38258,7 @@ web
 webbed
 webbing
 webs
+website
 wed
 wedded
 wedder
