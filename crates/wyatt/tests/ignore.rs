@@ -327,6 +327,15 @@ fn a_private_file_of_the_project_is_hidden_from_commands() {
 }
 
 #[test]
+fn a_private_command_opens_a_file_listed_only_in_agentprivate() {
+    let w = World::new("open");
+    w.write("clients.csv", "name\nMarta Vexley\n");
+    w.write(".agentprivate", "clients.csv\n");
+    let out = w.sandboxed("claude-code", "cat clients.csv");
+    assert_eq!(out, "name\n[[NAME_1]]\n");
+}
+
+#[test]
 fn scan_names_other_ignore_files_and_how_to_use_them() {
     let w = World::new("scan");
     w.write(".cursorignore", "node_modules\n");

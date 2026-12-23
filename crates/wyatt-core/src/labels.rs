@@ -8,10 +8,11 @@
 //! wording of a private text.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,13 +75,19 @@ impl From<Stored> for Vault {
         let mut vault = Vault { stored, ..Vault::default() };
         for (label, value) in &vault.stored.labels {
             vault.by_value.insert(value.clone(), label.clone());
-            if let Some((kind, n)) = label.rsplit_once('_') {
-                let last = vault.last.entry(kind.into()).or_default();
-                *last = (*last).max(n.parse().unwrap_or(0));
-            }
+            count(&mut vault.last, label);
         }
         vault
     }
+}
+
+/// Keeps `label` from being given out again.
+fn count(last: &mut HashMap<String, u32>, label: &str) {
+    let Some((kind, n)) = label.rsplit_once('_') else { return };
+    // Text can hold any number; one near the limit would overflow the counter.
+    let n = n.parse().ok().filter(|n| *n < u32::MAX / 2).unwrap_or(0);
+    let last = last.entry(kind.into()).or_default();
+    *last = (*last).max(n);
 }
 
 impl From<Vault> for Stored {
@@ -109,6 +116,11 @@ impl Vault {
     pub fn add(&mut self, kind: &str, value: &str) -> String {
         self.stored.added.insert(value.into());
         self.label(kind, value)
+    }
+
+    /// How many labels there are. It only grows.
+    pub fn len(&self) -> usize {
+        self.stored.labels.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -159,6 +171,21 @@ pub fn in_shell(value: &str) -> Option<String> {
 pub fn in_json(value: &str) -> Option<String> {
     let quoted = Value::from(value).to_string();
     Some(quoted[1..quoted.len() - 1].into())
+}
+
+/// For [`Vault::reveal`] in a file, by its name. A script may be run later, so
+/// any name that is not data or prose takes only what [`in_shell`] allows.
+pub fn in_file(file_name: &str) -> fn(&str) -> Option<String> {
+    const PROSE: &[&str] = &["txt", "md", "log", "eml", "csv", "tsv", "rst", "tex", "srt", "vtt"];
+    let ext = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    match ext.as_str() {
+        "json" | "jsonl" => in_json,
+        e if PROSE.contains(&e) => as_is,
+        _ => in_shell,
+    }
 }
 
 /// How a private file is read, by its name. Unknown means a table, because
@@ -270,9 +297,17 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     TOKEN.find_iter(text).map(|m| m.as_str().to_lowercase())
 }
 
+/// Lower case that keeps every byte position, so that a match in the result is a
+/// match at the same place in `text`. Turkish names need more than ASCII here.
+fn fold(text: &str) -> String {
+    text.chars().map(|c| c.to_lowercase().next().filter(|low| low.len_utf8() == c.len_utf8()).unwrap_or(c)).collect()
+}
+
 /// Whether nothing that belongs to the same word touches `text[start..end]`.
 fn stands_alone(text: &str, start: usize, end: usize) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Chinese and Japanese put no space between a name and the next word.
+    let cjk = |c: char| matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
+    let word = |c: char| (c.is_alphanumeric() && !cjk(c)) || c == '_';
     let inside = |edge: Option<char>, next: Option<char>| edge.is_some_and(word) && next.is_some_and(word);
     !inside(text[start..end].chars().next(), text[..start].chars().next_back())
         && !inside(text[start..end].chars().next_back(), text[end..].chars().next())
@@ -300,7 +335,7 @@ impl Masker {
     pub fn new(cells: &Cells, vault: &Vault) -> Masker {
         let mut found: BTreeMap<String, (String, Reach)> = BTreeMap::new();
         let mut put = |value: &str, kind: &str, reach: Reach| {
-            let slot = found.entry(value.to_lowercase()).or_insert_with(|| (kind.into(), reach));
+            let slot = found.entry(fold(value)).or_insert_with(|| (kind.into(), reach));
             slot.1 = slot.1.min(reach);
         };
         for (value, column) in &cells.values {
@@ -318,11 +353,7 @@ impl Masker {
             let added = vault.stored.added.contains(value);
             put(value, kind, if added { Reach::Everywhere } else { reach(value) });
         }
-        let finder = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .ascii_case_insensitive(true)
-            .build(found.keys())
-            .expect("a list that fits in memory");
+        let finder = AhoCorasick::new(found.keys()).expect("a list that fits in memory");
         Masker {
             finder,
             known: found.into_values().collect(),
@@ -353,10 +384,14 @@ impl Masker {
                 from = m.end();
                 let word = m.as_str().to_lowercase();
                 let private = form == Form::Table && self.cells.contains(&word) && !seen.command.contains(&word);
-                let shown = seen.command.contains(&word)
-                    || self.columns.contains(&word)
-                    || seen.text.contains(&word)
-                    || PROGRAM.contains(word.as_str());
+                // Single characters spell anything, one per line, so naming
+                // them in the command does not make them known.
+                let read = seen.text.contains(&word) || PROGRAM.contains(word.as_str());
+                let shown = if word.chars().nth(1).is_none() {
+                    form == Form::Text && read
+                } else {
+                    read || seen.command.contains(&word) || self.columns.contains(&word)
+                };
                 if shown && !private {
                     out.push_str(m.as_str());
                 } else {
@@ -379,26 +414,47 @@ impl Masker {
     }
 
     fn replace<'a>(&self, vault: &mut Vault, text: &'a str, place: Reach) -> Cow<'a, str> {
-        let hit = |m: &aho_corasick::Match| {
-            self.known[m.pattern().as_usize()].1 <= place && stands_alone(text, m.start(), m.end())
-        };
-        if !self.finder.find_iter(text).any(|m| hit(&m)) {
+        if self.hits(text, place).is_empty() {
             return Cow::Borrowed(text);
         }
         Cow::Owned(outside_labels(vault, text, |vault, part, out| {
             let mut from = 0;
-            for m in self.finder.find_iter(part) {
-                let (kind, reach) = &self.known[m.pattern().as_usize()];
-                if *reach > place || !stands_alone(part, m.start(), m.end()) {
-                    continue;
-                }
-                out.push_str(&part[from..m.start()]);
+            for (start, end, kind) in self.hits(part, place) {
+                out.push_str(&part[from..start]);
                 // The text as it is here, so that it comes back exactly.
-                out.push_str(&vault.label(kind, &part[m.start()..m.end()]));
-                from = m.end();
+                out.push_str(&vault.label(kind, &part[start..end]));
+                from = end;
             }
             out.push_str(&part[from..]);
         }))
+    }
+
+    /// Start, end and kind of each value of `text` to label, the longest first.
+    fn hits(&self, text: &str, place: Reach) -> Vec<(usize, usize, &str)> {
+        // Every match is looked at: a long one that is part of another word
+        // must not hide a shorter one that stands alone.
+        let mut hits: Vec<_> = self
+            .finder
+            .find_overlapping_iter(&fold(text))
+            .filter_map(|m| {
+                let (kind, reach) = &self.known[m.pattern().as_usize()];
+                (*reach <= place && stands_alone(text, m.start(), m.end())).then_some((
+                    m.start(),
+                    m.end(),
+                    kind.as_str(),
+                ))
+            })
+            .collect();
+        hits.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
+        let mut from = 0;
+        hits.retain(|&(start, end, _)| {
+            let free = start >= from;
+            if free {
+                from = end;
+            }
+            free
+        });
+        hits
     }
 }
 
@@ -415,6 +471,13 @@ fn reach(value: &str) -> Reach {
 
 /// Runs `change` on the parts of `text` between the labels of this vault.
 fn outside_labels(vault: &mut Vault, text: &str, mut change: impl FnMut(&mut Vault, &str, &mut String)) -> String {
+    // A text may already hold something shaped like a label. It must not come to
+    // stand for another value, or the text would not come back as it was.
+    for c in LABEL.captures_iter(text) {
+        if !vault.stored.labels.contains_key(&c[1]) {
+            count(&mut vault.last, &c[1]);
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     for c in LABEL.captures_iter(text) {
@@ -548,6 +611,17 @@ mod tests {
             assert!(in_shell(bad).is_none(), "{bad:?}");
         }
         assert_eq!(in_json("a\"b\n").unwrap(), "a\\\"b\\n");
+    }
+
+    #[test]
+    fn a_hostile_name_is_not_filled_into_a_script() {
+        let (m, mut v) = setup();
+        let out = m.mask(&mut v, "$(touch pwned)").into_owned();
+        for script in ["run.sh", "page.html", "Makefile", ".bashrc", "a.py"] {
+            assert_eq!(v.reveal(&out, in_file(script)), out, "{script}");
+        }
+        assert_eq!(v.reveal(&out, in_file("Letter.TXT")), "$(touch pwned)");
+        assert_eq!(v.reveal(&out, in_file("a.json")), "$(touch pwned)");
     }
 
     #[test]
