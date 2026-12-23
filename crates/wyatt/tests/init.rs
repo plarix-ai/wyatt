@@ -260,3 +260,33 @@ fn uninstall_takes_only_its_hooks_from_an_edited_file() {
     let now: Value = serde_json::from_str(&d.settings()).unwrap();
     assert_eq!(now, serde_json::json!({ "hooks": {}, "env": { "A": "2" } }));
 }
+
+#[test]
+fn install_sets_the_shell_prefix_and_leaves_another_one_alone() {
+    let d = Dir::new("prefix");
+    assert!(d.run(&["init", "claude"]).status.success());
+    let json: Value = serde_json::from_str(&d.settings()).unwrap();
+    assert_eq!(json["env"]["CLAUDE_CODE_SHELL_PREFIX"], format!("{WYATT} --shell-line"));
+
+    // A 1.0.0 install has the hooks and no prefix.
+    let new = d.settings();
+    let cut = new.find(",\n  \"env\"").unwrap();
+    fs::write(d.path("home/.claude/settings.json"), format!("{}\n}}\n", &new[..cut])).unwrap();
+    assert!(d.run(&["init", "claude"]).status.success());
+    assert_eq!(d.settings(), new);
+    assert!(d.run(&["uninstall", "claude"]).status.success());
+    assert_eq!(d.settings(), SETTINGS);
+
+    // Settings that have an `env` of their own get it back as it was.
+    let own = "{\n  \"env\": {\n    \"A\": \"1\"\n  }\n}\n";
+    fs::write(d.path("home/.claude/settings.json"), own).unwrap();
+    assert!(d.run(&["init", "claude"]).status.success());
+    assert!(d.run(&["uninstall", "claude"]).status.success());
+    assert_eq!(d.settings(), own);
+
+    let theirs = "{\"env\": {\"CLAUDE_CODE_SHELL_PREFIX\": \"/usr/bin/nice\"}}";
+    fs::write(d.path("home/.claude/settings.json"), theirs).unwrap();
+    let o = d.run(&["init", "claude"]);
+    assert!(!o.status.success() && text(&o).contains("already set"), "{}", text(&o));
+    assert_eq!(d.settings(), theirs);
+}

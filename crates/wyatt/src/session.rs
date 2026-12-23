@@ -351,6 +351,7 @@ impl Turn {
                 if let Some(id) = networked {
                     self.remember_run(id, command)?;
                 }
+                spec::expect_line(&self.state_dir, &line)?;
                 let mut input = call.input.clone();
                 input["command"] = line.into();
                 reply.input = Some(input);

@@ -63,6 +63,7 @@ wyatt scan                   # says whether the hook is on
 Gaps, checked against Codex 0.174.0:
 
 - **Trust.** Codex skips a hook you have not trusted, without stopping the call. Check `wyatt scan` after installing and after every `init`.
+- **Another hook can undo Wyatt.** If a second `PreToolUse` hook rewrites the same command and ends last, Codex runs its version, without the sandbox. Do not use Wyatt next to such a hook.
 - **No ask.** Codex hooks cannot ask you. A call Wyatt would ask about is denied, with the reason. Run it yourself if you want it.
 - **Crash or timeout.** Codex lets a call through when a hook fails, unless the hook is set to `onFailure: "block"`. Wyatt sets it (timeout 30 seconds). This setting is in the Codex source but not in its documentation, so a new Codex version could change it. Session end cannot be blocked and gets 3 seconds.
 - **Hooks can be switched off.** `hooks = false` under `[features]` in your config, or in a project's `.codex/config.toml`, turns every hook off. `wyatt scan` reports it. An administrator can prevent it: `wyatt init codex --managed` with `[features]` `hooks = true` in `/etc/codex/requirements.toml`.

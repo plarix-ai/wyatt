@@ -254,6 +254,11 @@ fn done(ok: bool, fail: u8) -> anyhow::Result<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    // Claude Code runs this before every shell line, so it skips the parser.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == cmd::init::SHELL_FLAG) {
+        return ExitCode::from(cmd::hook::shell(args.next()));
+    }
     let cli = Cli::parse();
     let ok = |r: anyhow::Result<()>| r.map(|()| ExitCode::SUCCESS);
     let res = match cli.cmd {

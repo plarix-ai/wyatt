@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::sandbox::Spec;
 
@@ -73,6 +74,31 @@ pub fn save(state: &Path, spec: &Spec, keep_env: &[String]) -> io::Result<String
     let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(file(state, &id)?)?;
     f.write_all(&serde_json::to_vec(&stored)?)?;
     Ok(id)
+}
+
+/// A wrapped line as Claude Code runs it, stdin redirect or not.
+fn line_file(state: &Path, line: &str) -> PathBuf {
+    let line = line.trim();
+    let line = line.strip_suffix("< /dev/null").unwrap_or(line).trim_end();
+    state.join("lines").join(hex::encode(Sha256::digest(line.as_bytes())))
+}
+
+/// Remembers a line Wyatt wrote, so that its shell prefix can tell it from one
+/// that only looks like it.
+pub fn expect_line(state: &Path, line: &str) -> io::Result<()> {
+    let dir = state.join("lines");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    remove_stale(&dir)?;
+    fs::write(line_file(state, line), "")
+}
+
+/// Whether Wyatt wrote this line and it has not run yet. It counts once.
+pub fn take_line(state: &Path, line: &str) -> io::Result<bool> {
+    match fs::remove_file(line_file(state, line)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Takes back a spec no command has read yet. False if there is none.
