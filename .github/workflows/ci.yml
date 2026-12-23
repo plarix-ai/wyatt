@@ -28,6 +28,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked
       - run: cargo build --locked
+      - name: The release is static, so the Linux code must compile against musl too
+        run: rustup target add x86_64-unknown-linux-musl && cargo check --locked --target x86_64-unknown-linux-musl
       - name: Without the AppArmor profile, wyatt exec fails closed and names the fix
         run: |
           test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
@@ -56,6 +58,9 @@ jobs:
       - run: packaging/test-install.sh
 
   macos:
+    # macOS runners are scarce: only for what goes to main, and release branches.
+    # release.yml runs the same tests on a tag.
+    if: github.base_ref == 'main' || contains(github.head_ref, 'release')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

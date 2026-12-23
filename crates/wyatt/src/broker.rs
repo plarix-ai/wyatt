@@ -819,6 +819,8 @@ mod tests {
         let command = format!("gh pr create --title t --body \"$(cat <<'EOF'\n{body}\n\nEOF\n)\"");
         let got = r.parse(&command).unwrap();
         assert_eq!(got.argv.last().unwrap(), body);
+        // The bash 3.2 that macOS ships misreads quotes in a heredoc inside `$()`.
+        #[cfg(target_os = "linux")]
         assert_eq!(bash_words(&r.dir, &command).unwrap(), words(&command).unwrap());
         for bad in [
             "gh pr comment 1 -b \"$(cat <<EOF\n$(id)\nEOF\n)\"",
