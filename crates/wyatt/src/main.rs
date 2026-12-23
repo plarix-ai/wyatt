@@ -4,6 +4,7 @@ mod broker;
 mod clock;
 mod cmd;
 mod config;
+mod gitattrs;
 mod guard;
 mod paths;
 mod sandbox;
