@@ -1,5 +1,6 @@
-//! `config.yaml`: what a person can change about the guard. A typo must never
-//! turn a protection off, so unknown keys and bad values are errors.
+//! `config.yaml` and the project's `.agentignore` and `.agentprivate`: what a
+//! person can change about the guard. A typo must never turn a protection off,
+//! so unknown keys and bad values are errors.
 
 use std::fs;
 use std::io;
@@ -7,11 +8,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use globset::{GlobBuilder, GlobMatcher};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
 
 /// Folders that are never worth searching for memory files or glob matches.
 pub const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv"];
 const WALK_LIMIT: usize = 500_000;
+/// Gitignore files in the project root: never readable, and usable but never shown.
+pub const IGNORE_FILES: [&str; 2] = [".agentignore", ".agentprivate"];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -32,13 +36,22 @@ pub struct Config {
     pub trusted_mcp: Vec<String>,
     pub keep_env: Vec<String>,
     pub private: Vec<Pattern>,
+    /// `.agentignore`.
+    pub ignored: IgnoreFile,
+    pub agent_private: IgnoreFile,
 }
 
 impl Config {
     /// Whether the agent may use this file but not see its values. A file that
     /// is also secret stays hidden: `private` never opens anything.
     pub fn is_private(&self, path: &Path) -> bool {
-        self.private.iter().any(|p| p.covers(path))
+        let named = self.private.iter().any(|p| p.covers(path)) || self.agent_private.covers(path);
+        named && !self.is_hidden(path)
+    }
+
+    fn is_hidden(&self, path: &Path) -> bool {
+        let by_config = self.hide.iter().any(|h| h.covers(path)) && !self.show.iter().any(|s| s.covers(path));
+        by_config || self.ignored.covers(path)
     }
 
     /// The private files that exist now.
@@ -47,6 +60,7 @@ impl Config {
         for p in &self.private {
             p.expand(&mut named)?;
         }
+        self.agent_private.expand(&mut named)?;
         let mut out = Vec::new();
         for path in named {
             if path.is_dir() {
@@ -60,6 +74,7 @@ impl Config {
                 out.push(path);
             }
         }
+        out.retain(|p| !self.is_hidden(p));
         out.sort();
         out.dedup();
         Ok(out)
@@ -121,10 +136,84 @@ impl Pattern {
     }
 }
 
+/// One gitignore file in the project root, with git's own rules: the last
+/// matching line wins, and nothing comes back out of an ignored directory.
+#[derive(Debug)]
+pub struct IgnoreFile {
+    root: PathBuf,
+    text: String,
+    rules: Gitignore,
+}
+
+impl Default for IgnoreFile {
+    fn default() -> IgnoreFile {
+        IgnoreFile { root: PathBuf::new(), text: String::new(), rules: Gitignore::empty() }
+    }
+}
+
+impl IgnoreFile {
+    /// A missing file ignores nothing. A link could be pointed elsewhere, so it
+    /// is an error, like any file that cannot be read.
+    pub fn load(project: &Path, name: &str) -> anyhow::Result<IgnoreFile> {
+        let file = project.join(name);
+        let failed = || format!("reading {}", file.display());
+        match fs::symlink_metadata(&file) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => bail!("{} must be a regular file, not a link or a directory", file.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(IgnoreFile::default()),
+            Err(e) => return Err(e).with_context(failed),
+        }
+        let text = fs::read_to_string(&file).with_context(failed)?;
+        let mut builder = GitignoreBuilder::new(project);
+        for line in text.lines() {
+            builder.add_line(None, line).with_context(|| format!("{}: line {line:?}", file.display()))?;
+        }
+        let rules = builder.build().with_context(failed)?;
+        Ok(IgnoreFile { root: project.to_path_buf(), text, rules })
+    }
+
+    /// Whether `path` or a directory above it, up to the project, is ignored.
+    pub fn covers(&self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let mut at = self.root.clone();
+        let mut parts = rel.components().peekable();
+        while !self.rules.is_empty()
+            && let Some(part) = parts.next()
+        {
+            at.push(part);
+            let is_dir = parts.peek().is_some() || fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
+            if self.rules.matched(&at, is_dir).is_ignore() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The ignored files and directories that exist now.
+    pub fn expand(&self, out: &mut Vec<PathBuf>) -> io::Result<()> {
+        if self.rules.is_empty() {
+            return Ok(());
+        }
+        // Dependencies and build output are searched only if a line names them.
+        let skip: Vec<&str> = SKIP_DIRS.iter().copied().filter(|d| !self.text.contains(d)).collect();
+        walk_skipping(&self.root, &skip, &mut |path, is_dir| {
+            let hit = self.rules.matched(path, is_dir).is_ignore();
+            if hit {
+                out.push(path.to_path_buf());
+            }
+            !hit
+        })
+    }
+}
+
 /// Visits everything below `root` without following symlinks. `visit` returns
 /// false to stay out of a directory. A tree too large to search is an error,
 /// because an unsearched part could hold a file that must be protected.
 pub fn walk(root: &Path, visit: &mut dyn FnMut(&Path, bool) -> bool) -> io::Result<()> {
+    walk_skipping(root, SKIP_DIRS, visit)
+}
+
+fn walk_skipping(root: &Path, skipped: &[&str], visit: &mut dyn FnMut(&Path, bool) -> bool) -> io::Result<()> {
     let mut seen = 0;
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
@@ -142,7 +231,7 @@ pub fn walk(root: &Path, visit: &mut dyn FnMut(&Path, bool) -> bool) -> io::Resu
             }
             let is_dir = entry.file_type()?.is_dir();
             let path = entry.path();
-            let skip = is_dir && SKIP_DIRS.iter().any(|s| entry.file_name() == *s);
+            let skip = is_dir && skipped.iter().any(|s| entry.file_name() == *s);
             if visit(&path, is_dir) && is_dir && !skip {
                 todo.push(path);
             }
@@ -173,18 +262,20 @@ fn parse(text: &str, home: &Path, project: &Path) -> anyhow::Result<Config> {
         trusted_mcp: names("trusted_mcp", raw.trusted_mcp, "_-.")?,
         keep_env: names("keep_env", raw.keep_env, "_")?,
         private: patterns("private", &raw.private, home, project)?,
+        ..Config::default()
     })
 }
 
 /// A missing file means the defaults.
 pub fn load(dir: &Path, home: &Path, project: &Path) -> anyhow::Result<Config> {
     let file = dir.join("config.yaml");
-    let text = match fs::read_to_string(&file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+    let config = match fs::read_to_string(&file) {
+        Ok(text) => parse(&text, home, project).with_context(|| format!("{} is not valid", file.display()))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e).context(format!("reading {}", file.display())),
     };
-    parse(&text, home, project).with_context(|| format!("{} is not valid", file.display()))
+    let [ignored, agent_private] = IGNORE_FILES.map(|name| IgnoreFile::load(project, name));
+    Ok(Config { ignored: ignored?, agent_private: agent_private?, ..config })
 }
 
 #[cfg(test)]

@@ -180,11 +180,13 @@ impl Turn {
         files.dedup();
         // Without the private entries, to see what is hidden in its own right.
         let patterns = std::mem::take(&mut config.private);
+        let agent_private = std::mem::take(&mut config.agent_private);
         let secrets = self.secrets(config).map(|s| {
             let open = files.iter().filter(|f| !self.holds_secret(f, config, &s)).cloned().collect();
             (s, open)
         });
         config.private = patterns;
+        config.agent_private = agent_private;
         let (mut secrets, open): (Secrets, Vec<PathBuf>) = secrets?;
         secrets.hide.extend(files.iter().cloned());
         Ok((secrets, Private { files, open }))

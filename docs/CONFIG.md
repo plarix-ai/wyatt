@@ -20,6 +20,8 @@ trusted_mcp:               # MCP servers whose output does not mark the session 
   - my-local-docs
 keep_env:                  # variables to pass on although the name looks secret
   - PUBLIC_API_KEY
+private:                   # files a command may use but the agent may not read
+  - ~/work/clients.csv
 ```
 
 | Key | Value | Effect |
@@ -29,10 +31,22 @@ keep_env:                  # variables to pass on although the name looks secret
 | `write` | paths or globs | Writable from Bash, in addition to the project, temp and package caches |
 | `trusted_mcp` | server names | Output of these servers does not set the `untrusted` label |
 | `keep_env` | variable names | These variables reach shell commands |
+| `private` | paths or globs | Hidden from commands and file tools. Never opens a hidden or secret file |
 
 `show` works on a secret as `wyatt scan --json` lists it: it cannot open one file inside a hidden folder such as `~/.ssh`.
 
 `show`, `write`, `trusted_mcp` and `keep_env` each remove some protection. The agent can neither read nor write this file.
+
+## Ignore files
+
+Two optional files in the project root use gitignore syntax, including `!`, `**` and directory patterns:
+
+| File | Effect |
+|---|---|
+| `.agentignore` | Never readable by the agent. The kernel sandbox enforces it, also for `wyatt exec` run in that directory |
+| `.agentprivate` | Same list format, for private files: the same as `private:` above |
+
+A `!` line only undoes lines of the same file: it never opens a built-in secret or anything `config.yaml` names. The agent cannot change or delete either file. A link or an unreadable file under one of these names blocks every call. `node_modules`, `target`, `.venv` and `.git` are searched only if a line names them. Ignore files of other tools such as `.cursorignore` are not enforced; `wyatt scan` names them.
 
 ## Extra rules
 
