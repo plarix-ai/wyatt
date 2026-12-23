@@ -1,6 +1,6 @@
 [package]
 name = "wyatt"
-description = "Runtime policy enforcement daemon and CLI for AI agents"
+description = "Keeps secrets and private files away from AI coding agents: a sandbox and labels, through the agent's own hooks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

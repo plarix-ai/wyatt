@@ -15,8 +15,8 @@ die() {
 target() {
     case "$(uname -s)" in
         Linux) os=unknown-linux-musl ;;
-        Darwin) os=apple-darwin ;;
-        *) die "no release for $(uname -s), only Linux and macOS" ;;
+        Darwin) die "macOS is not ready yet: its sandbox has not passed our tests" ;;
+        *) die "no release for $(uname -s), only Linux" ;;
     esac
     case "$(uname -m)" in
         x86_64 | amd64) cpu=x86_64 ;;

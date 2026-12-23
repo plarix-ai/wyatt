@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
 
 Private files: the agent can use them, the model sees labels. Claude Code on Linux. How to use it and what it misses: [docs/PRIVATE.md](docs/PRIVATE.md).
 
