@@ -11,15 +11,18 @@
 # What remains open once this is loaded:
 # - ~/.local/bin is yours to write, so any program running as you can put its
 #   own binary there and get a user namespace with every capability inside it.
-#   With wyatt only in /usr/local/bin you can delete the ~/.local/bin part of
-#   the path below and close that.
+#   With wyatt only in /usr/local/bin you can delete the ~/.local/bin path
+#   below and close that.
 # - `aa-exec -p wyatt` switches into this profile without the binary, as with
 #   every "unconfined" profile Ubuntu itself ships.
 
 abi <abi/4.0>,
 include <tunables/global>
 
-profile wyatt {/usr/local,@{HOME}/.local}/bin/wyatt flags=(unconfined) {
+# Where install.sh and a system wide install put the binary.
+@{wyatt_bin} = /usr/local/bin/wyatt @{HOME}/.local/bin/wyatt
+
+profile wyatt @{wyatt_bin} flags=(unconfined) {
   userns,
 
   include if exists <local/wyatt>
