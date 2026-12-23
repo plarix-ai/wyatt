@@ -1,6 +1,7 @@
 name: release
 
-# A tag builds and drafts the release for Linux and macOS.
+# A tag builds and drafts the Linux release. macOS is left out until its tests
+# pass (see the macos job in ci.yml).
 on:
   push:
     tags: ["v*"]
@@ -12,14 +13,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  linux:
     strategy:
       matrix:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -28,13 +27,12 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
       - run: cargo build --release --locked --target "$TARGET"
       - name: Check that the binary is static
-        if: runner.os == 'Linux'
         run: file "target/$TARGET/release/wyatt" | grep -E 'statically linked|static-pie linked'
       - name: Package
         run: |
           mkdir stage
           cp "target/$TARGET/release/wyatt" LICENSE stage/
-          if [ "$RUNNER_OS" = Linux ]; then cp packaging/apparmor/wyatt stage/wyatt.apparmor; fi
+          cp packaging/apparmor/wyatt stage/wyatt.apparmor
           packaging/package.sh stage "$TARGET" dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -43,7 +41,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: linux
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the draft release

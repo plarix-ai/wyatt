@@ -2,7 +2,7 @@
 
 The agent can work with a file that the model never sees. The model gets labels such as `[[NAME_3]]`. You see the real values on screen and in files.
 
-Needs Wyatt 2.0.0 or later (`wyatt --version`), Claude Code and Linux. Before 2.0.0 is released, build it from the development branch: `cargo install --locked --git https://github.com/plarix-ai/wyatt --branch v2-next wyatt`.
+Needs Wyatt 2.0.0 or later (`wyatt --version`), Claude Code and Linux.
 
 ## Use it
 
