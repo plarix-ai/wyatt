@@ -277,7 +277,20 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
-        Cmd::Exec { mut hide, secrets, show, protect, write, no_net, keep_env, state, spec, brokered, scratch, command } => {
+        Cmd::Exec {
+            mut hide,
+            secrets,
+            show,
+            protect,
+            write,
+            no_net,
+            keep_env,
+            state,
+            spec,
+            brokered,
+            scratch,
+            command,
+        } => {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
                 Some(id) => spec::take(&state, &id),
