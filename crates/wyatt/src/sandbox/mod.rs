@@ -6,11 +6,11 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
-use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::{ffi::OsString, path::Path, process::Command};
 
 #[cfg(target_os = "macos")]
 pub use macos::confine;
