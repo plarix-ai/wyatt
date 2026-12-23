@@ -1,0 +1,23 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "transcript_path": "HOME/.claude/projects/shop/00000000-0000-4000-8000-000000000000.jsonl",
+  "cwd": "PROJECT",
+  "scratchpad_dir": "/tmp/claude-1000/shop/00000000-0000-4000-8000-000000000000/scratchpad",
+  "prompt_id": "11111111-1111-4111-8111-111111111111",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {},
+  "tool_response": {
+    "stdout": "",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_000000000000000000000000",
+  "duration_ms": 40
+}
