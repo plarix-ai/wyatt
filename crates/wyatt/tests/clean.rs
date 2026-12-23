@@ -178,6 +178,19 @@ fn large_output_arrives_whole() {
 }
 
 #[test]
+fn a_private_command_that_exits_at_once_loses_no_line() {
+    let w = World::new("fast");
+    w.write("clients.csv", "name\n");
+    w.write(".agentprivate", "clients.csv\n");
+    let line = w.line("seq 500001 520000 # clients.csv");
+    let started = Instant::now();
+    let o = w.shell(&line).output().unwrap();
+    println!("20,000 new values took {:?}", started.elapsed());
+    assert_eq!(stdout(&o).lines().count(), 20_000, "{}", stderr(&o));
+    assert!(stdout(&o).lines().all(|l| l.starts_with("[[RESULT_") || l == "500001" || l == "520000"));
+}
+
+#[test]
 fn a_value_in_a_very_long_line_does_not_slip_through_a_cut() {
     let w = World::new("long");
     // A key every 1000 bytes of one 400 KB line, so some lie on every cut.
