@@ -49,6 +49,12 @@ pub struct Session {
     /// The memory files as last seen, kept while the session is untrusted.
     #[serde(default)]
     pub memory: Option<BTreeMap<String, Stamp>>,
+    /// The commands that were given the network: spec id to command line.
+    #[serde(default)]
+    pub runs: BTreeMap<String, String>,
+    /// The project's settings files that were missing at its first command.
+    #[serde(default)]
+    pub absent: Option<Vec<PathBuf>>,
 }
 
 impl Session {

@@ -4,8 +4,9 @@
 
 mod line;
 mod memory;
+mod runs;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -24,15 +25,15 @@ use crate::audit::Audit;
 use crate::config::{self, Config};
 use crate::guard::{self, Facts, Run};
 use crate::state::{self, Ledger, SECRET, Session, State, UNTRUSTED};
-use crate::{broker, clock, paths, secrets};
+use crate::{broker, clock, paths, secrets, spec};
 
 const CONTEXT: &str = "Wyatt is on. Shell commands run in a sandbox where secret files such as .env and SSH keys \
     are hidden and writes go only to the project, temp and package caches. If a test or dev server needs the env \
     files, run it as `wyatt-secrets <command>`: it has no network, their values are redacted and every file it writes is thrown away when it ends. When Wyatt blocks \
     something, do not work around it; tell the user.";
 
-const QUARANTINED: &str = "Wyatt moved an instruction file that a shell command created at the top of the \
-project into its state directory. Write such files with the file tools.";
+const QUARANTINED: &str = "Wyatt moved an instruction or settings file that a shell command created in the project \
+into its state directory. A command may not create such a file.";
 
 const HOME_STARTUP: &[&str] = &[
     ".bashrc",
@@ -104,7 +105,7 @@ pub struct Reply {
     /// The output with secrets cut out, to show the model instead.
     pub output: Option<Value>,
     /// Text for the model to read.
-    pub note: Option<&'static str>,
+    pub note: Option<String>,
 }
 
 /// An error means nothing could be decided: the adapter must block the call.
@@ -116,7 +117,7 @@ pub fn handle(ctx: Context, event: Event) -> anyhow::Result<Reply> {
         Event::SettingsChanged { file } => turn.settings_changed(&file),
         Event::Before(call) => turn.before(&call),
         Event::After { call, output } => turn.after(&call, output),
-        Event::End => turn.sweep().map(|()| Reply::default()),
+        Event::End => turn.end(),
     }
 }
 
@@ -128,6 +129,8 @@ struct Turn {
     config_dir: PathBuf,
     home: PathBuf,
     project: PathBuf,
+    /// The commands this event stopped, because the session got a secret.
+    stopped: Vec<String>,
 }
 
 /// The secret paths of this machine and project.
@@ -165,7 +168,7 @@ impl Turn {
         }
         let config_dir = paths::canonical(&std::path::absolute(paths::config_dir())?);
         let home = paths::canonical(&paths::home());
-        Ok(Turn { ctx, state, session, state_dir, config_dir, home, project })
+        Ok(Turn { ctx, state, session, state_dir, config_dir, home, project, stopped: Vec::new() })
     }
 
     fn config(&self) -> anyhow::Result<Config> {
@@ -329,8 +332,13 @@ impl Turn {
             }
             if decision.run != Run::AsIs {
                 let command = guard::command(&call.input).unwrap_or_default();
+                self.watch_absent()?;
+                let (line, networked) = self.wrap(command, &decision.run, &config, &secrets)?;
+                if let Some(id) = networked {
+                    self.remember_run(id, command)?;
+                }
                 let mut input = call.input.clone();
-                input["command"] = self.wrap(command, &decision.run, &config, &secrets)?.into();
+                input["command"] = line.into();
                 reply.input = Some(input);
             }
             self.label_written_memory(call)?;
@@ -338,6 +346,7 @@ impl Turn {
         self.record("before", Some(call), json!({ "verdict": decision.verdict, "reason": decision.reason }))?;
         reply.verdict = Some(decision.verdict);
         reply.reason = decision.reason;
+        reply.note = self.stopped_note();
         Ok(reply)
     }
 
@@ -350,13 +359,47 @@ impl Turn {
             let why = format!("{} showed up in the output of {}", high.join(", "), call.name);
             self.label(&[(SECRET, why)])?;
         }
-        let moved = call.kind == Kind::Shell && self.quarantine_new_memory()?;
+        let moved = self.quarantine(call.kind == Kind::Shell)?;
         self.sweep()?;
         if !found.is_empty() {
             self.record("after", Some(call), json!({ "redacted": found }))?;
         }
         let output = (!found.is_empty()).then_some(output);
-        Ok(Reply { output, note: moved.then_some(QUARANTINED), ..Reply::default() })
+        let notes: Vec<String> =
+            moved.then(|| QUARANTINED.to_string()).into_iter().chain(self.stopped_note()).collect();
+        let note = (!notes.is_empty()).then(|| notes.join("\n"));
+        Ok(Reply { output, note, ..Reply::default() })
+    }
+
+    fn end(self) -> anyhow::Result<Reply> {
+        self.quarantine(false)?;
+        self.sweep()?;
+        Ok(Reply::default())
+    }
+
+    fn remember_run(&mut self, id: String, command: &str) -> anyhow::Result<()> {
+        let shown = dlp()?.redact_str(command, &mut Findings::new()).chars().take(80).collect();
+        self.session = self.state.update_session(&self.ctx.session_id, |s| {
+            s.runs.insert(id.clone(), shown);
+        })?;
+        // A call running beside this one may have brought a secret in since the
+        // sandbox was built with the network.
+        if self.session.has(SECRET) {
+            spec::remove(&self.state_dir, &id)?;
+            return Err(anyhow!("the session got a secret while this command was prepared; run it again"));
+        }
+        Ok(())
+    }
+
+    fn stopped_note(&self) -> Option<String> {
+        let list: Vec<String> = self.stopped.iter().map(|c| format!("`{c}`")).collect();
+        (!list.is_empty()).then(|| {
+            format!(
+                "Wyatt stopped these commands and everything they started, because this session now holds a \
+                 secret and they still had the network: {}",
+                list.join(", ")
+            )
+        })
     }
 
     /// Adds labels to the session. The first `untrusted` also remembers the
@@ -364,6 +407,7 @@ impl Turn {
     fn label(&mut self, labels: &[(&str, String)]) -> anyhow::Result<()> {
         let taints = labels.iter().any(|l| l.0 == UNTRUSTED) && self.session.memory.is_none();
         let memory = if taints { Some(self.memory_stamps()?) } else { None };
+        let mut runs = BTreeMap::new();
         self.session = self.state.update_session(&self.ctx.session_id, |s| {
             for (name, reason) in labels {
                 state::add(&mut s.labels, name, reason);
@@ -371,7 +415,11 @@ impl Turn {
             if s.memory.is_none() {
                 s.memory = memory;
             }
+            if s.has(SECRET) {
+                runs = std::mem::take(&mut s.runs);
+            }
         })?;
+        self.stopped.extend(runs::stop(&self.state_dir, &runs)?);
         Ok(())
     }
 
@@ -386,7 +434,7 @@ impl Turn {
             self.label(&tainted)?;
         }
         self.record("start", None, json!({ "source": source }))?;
-        Ok(Reply { note: Some(CONTEXT), ..Reply::default() })
+        Ok(Reply { note: Some(CONTEXT.into()), ..Reply::default() })
     }
 
     fn loaded(mut self, file: &Path) -> anyhow::Result<Reply> {

@@ -98,8 +98,15 @@ impl Turn {
         Ok(outermost(out))
     }
 
-    /// The shell line that runs the command inside `wyatt exec`.
-    pub(super) fn wrap(&self, command: &str, run: &Run, config: &Config, secrets: &Secrets) -> anyhow::Result<String> {
+    /// The shell line that runs the command inside `wyatt exec`, and the id of
+    /// its spec if it gets the network.
+    pub(super) fn wrap(
+        &self,
+        command: &str,
+        run: &Run,
+        config: &Config,
+        secrets: &Secrets,
+    ) -> anyhow::Result<(String, Option<String>)> {
         let exe = std::env::current_exe()?;
         let writable = self.writable(config)?;
         let mut hide = outermost(secrets.hide.clone());
@@ -124,11 +131,12 @@ impl Turn {
         let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
-        args.extend([self.state_dir.clone().into(), "--spec".into(), id.into()]);
+        args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
+        let networked = net.then_some(id);
         if *run == Run::Brokered {
             // Exec takes the line as one word and checks it again inside.
             args.extend(["--brokered".into(), "--".into(), command.into()]);
-            return Ok(shell_line(&args));
+            return Ok((shell_line(&args), networked));
         }
         args.push("--".into());
         let inner = match run {
@@ -146,7 +154,7 @@ impl Turn {
             outer.append(&mut args);
             args = outer;
         }
-        Ok(carry_directory(&shell_line(&args), &self.state_dir.join("tmp")))
+        Ok((carry_directory(&shell_line(&args), &self.state_dir.join("tmp")), networked))
     }
 }
 

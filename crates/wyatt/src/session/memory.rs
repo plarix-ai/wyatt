@@ -85,32 +85,59 @@ impl Turn {
         Ok(())
     }
 
-    /// A command may not write instruction files, and the sandbox cannot stop
-    /// it from making a missing one. So one that appears at the top of the
-    /// project during a command of an untrusted session is moved aside.
-    pub(super) fn quarantine_new_memory(&self) -> anyhow::Result<bool> {
-        let Some(before) = &self.session.memory else { return Ok(false) };
-        let ledger = self.state.ledger()?;
-        let mut moved = false;
-        for name in agents::ALL.iter().flat_map(|a| a.memory_names) {
-            let file = self.project.join(name);
-            let key = file.to_string_lossy().into_owned();
-            // The ledger has the files a file tool wrote.
-            if before.contains_key(&key) || ledger.contains_key(&key) || fs::symlink_metadata(&file).is_err() {
-                continue;
-            }
-            let dir = self.state_dir.join("quarantine");
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-            let kept = dir.join(format!("{}-{name}", clock::now_ms()));
-            // The state directory may be on another filesystem.
-            if fs::rename(&file, &kept).is_err() {
-                fs::copy(&file, &kept)?;
-                fs::remove_file(&file)?;
-            }
-            self.audit("quarantine", json!({ "file": file, "kept": kept }))?;
-            moved = true;
+    /// Remembers which settings files of the project are missing now.
+    pub(super) fn watch_absent(&mut self) -> anyhow::Result<()> {
+        if self.session.absent.is_some() {
+            return Ok(());
         }
-        Ok(moved)
+        let absent: Vec<PathBuf> = agents::ALL
+            .iter()
+            .flat_map(|a| a.project_control)
+            .map(|f| self.project.join(f))
+            .filter(|f| fs::symlink_metadata(f).is_err())
+            .collect();
+        self.session = self.state.update_session(&self.ctx.session_id, |s| {
+            s.absent.get_or_insert(absent);
+        })?;
+        Ok(())
+    }
+
+    /// The sandbox cannot stop a command from making a missing file, so one it
+    /// may not write is moved aside when it appears: a settings file of the
+    /// project always, an instruction file at its top if the session is
+    /// untrusted. `commands` says whether a command just ran.
+    pub(super) fn quarantine(&self, commands: bool) -> anyhow::Result<bool> {
+        let mut new: Vec<PathBuf> = self.session.absent.clone().unwrap_or_default();
+        if let Some(before) = self.session.memory.as_ref().filter(|_| commands) {
+            let ledger = self.state.ledger()?;
+            // The ledger has the files a file tool wrote.
+            let unknown = |f: &PathBuf| {
+                let key = f.to_string_lossy();
+                !before.contains_key(&*key) && !ledger.contains_key(&*key)
+            };
+            let names = agents::ALL.iter().flat_map(|a| a.memory_names);
+            new.extend(names.map(|n| self.project.join(n)).filter(unknown));
+        }
+        new.retain(|f| fs::symlink_metadata(f).is_ok());
+        new.sort();
+        new.dedup();
+        for file in &new {
+            self.move_aside(file)?;
+        }
+        Ok(!new.is_empty())
+    }
+
+    fn move_aside(&self, file: &Path) -> anyhow::Result<()> {
+        let dir = self.state_dir.join("quarantine");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let kept = dir.join(format!("{}-{name}", clock::now_ms()));
+        // The state directory may be on another filesystem.
+        if fs::rename(file, &kept).is_err() {
+            fs::copy(file, &kept)?;
+            fs::remove_file(file)?;
+        }
+        self.audit("quarantine", json!({ "file": file, "kept": kept }))
     }
 
     pub(super) fn label_files(&self, files: &[&String], label: &str, reason: &str) -> anyhow::Result<()> {

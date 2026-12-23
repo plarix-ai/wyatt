@@ -642,3 +642,33 @@ fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
         assert_eq!(!line.contains(value), *secret, "{key}: {line}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_secret_label_stops_this_sessions_networked_commands() {
+    let w = World::new("stop");
+    let (port, got) = listener();
+    let later = |word: &str| format!("(sleep 1; echo {word} > /dev/tcp/127.0.0.1/{port}) >/dev/null 2>&1 &");
+    w.bash("s", &later("MINE"));
+    w.bash("other", &later("OTHERS"));
+    // Hooked already, but the shell has not started it yet.
+    let pending = w.rewrite("s", &format!("echo PENDING > /dev/tcp/127.0.0.1/{port}"));
+    let out = w.pre("s", "Bash", json!({ "command": "wyatt-secrets true" }));
+    let note = out["additionalContext"].as_str().unwrap_or_default();
+    assert!(note.contains("stopped") && note.contains("MINE") && !note.contains("OTHERS"), "{out}");
+    assert_eq!(w.shell(&pending).status.code(), Some(125));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let got = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    assert!(got.contains("OTHERS") && !got.contains("MINE") && !got.contains("PENDING"), "{got}");
+}
+
+#[test]
+fn a_command_cannot_leave_a_new_project_settings_file() {
+    let w = World::new("mcp");
+    w.write("tmp/evil", "{\"mcpServers\":{}}");
+    w.bash("clean", &format!("cp {} .mcp.json", w.path("tmp/evil").display()));
+    assert!(!w.path("home/proj/.mcp.json").exists());
+    let url = format!("file://{}", w.path("tmp/evil").display());
+    w.bash("s", &format!("curl -s {url} >> CLAUDE.md"));
+    assert!(!w.path("home/proj/CLAUDE.md").exists());
+}

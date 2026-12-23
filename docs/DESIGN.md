@@ -21,6 +21,8 @@ A session collects labels. They never go away unless a person runs `wyatt trust`
 | `untrusted` | it used WebFetch or WebSearch, got output from an MCP server that is not listed as trusted, ran a command that downloads content (`curl`, `wget`, `git clone/fetch/pull`, `gh`), or read a file labelled `untrusted` | `wyatt-secrets` commands are refused. Memory files are read-only for Bash, and one written with Write or Edit is labelled `untrusted` in the ledger |
 | `secret` | it ran a `wyatt-secrets` command, or a high-confidence secret showed up in tool output | nothing leaves: Bash has no network, and WebFetch, WebSearch, brokered commands and MCP tools are denied |
 
+When a session becomes `secret`, its commands that still have the network are stopped with everything they started (Linux), and the model is told which. A command may not create a missing settings file of the project, or in an untrusted session an instruction file at its top: one that appears is moved to the state directory.
+
 Memory files carry labels too, in a ledger. Ordinary source files are never labelled, only memory files: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.claude/` (commands, skills, agents, rules) and Claude's own memory directory. Labelling every file a tainted session edits would soon label the whole project.
 
 ## What happens to each tool
