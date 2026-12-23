@@ -123,3 +123,17 @@ fn a_very_long_line_is_fine() {
         masker.text(&mut vault, &line);
     }
 }
+
+#[test]
+fn a_name_is_found_in_any_case_and_alphabet() {
+    let mut cells = Cells::default();
+    cells.read("c.csv", "id,name\n1,Şükrü Ağaoğlu\n2,Jürgen Müller\n3,Андрей Петров\n4,王小明\n5,İpek Işık\n");
+    let mut vault = Vault::default();
+    let masker = Masker::new(&cells, &vault);
+    for name in ["Şükrü Ağaoğlu", "ŞÜKRÜ AĞAOĞLU", "şükrü ağaoğlu", "JÜRGEN MÜLLER", "андрей петров", "İpek Işık"]
+    {
+        let out = masker.mask(&mut vault, &format!("cc {name}, today")).into_owned();
+        assert!(out.starts_with("cc [[NAME_") && out.ends_with("]], today"), "{name}: {out}");
+        assert_eq!(vault.reveal(&out, as_is), format!("cc {name}, today"));
+    }
+}
