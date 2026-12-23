@@ -397,11 +397,14 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     // directory that is about to be made private.
     let blank = path_handle(&blank)?;
     let blank_at = PathBuf::from(format!("/proc/self/fd/{}", blank.as_raw_fd()));
-    let changes = match &spec.scratch {
-        Some(dir) => Some(scratch::mount_over(dir, &write, &temps, &cwd)?),
+    let (changes, read_only) = match &spec.scratch {
+        Some(dir) => {
+            let (handle, read_only) = scratch::mount_over(dir, &write, &temps, &cwd)?;
+            (Some(handle), read_only)
+        }
         None => {
             read_only_except(&write)?;
-            None
+            (None, Vec::new())
         }
     };
     // A private temp directory takes what was in the shared one out of reach.
@@ -445,5 +448,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     if spec.scratch.is_some() {
         silence_descriptor_nine()?;
     }
-    landlock(&[&spec.write[..], &temps].concat())
+    let mut writable = [&spec.write[..], &temps].concat();
+    writable.retain(|p| !fs::canonicalize(p).is_ok_and(|p| read_only.contains(&p)));
+    landlock(&writable)
 }

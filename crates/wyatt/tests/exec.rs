@@ -11,9 +11,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::symlink;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -607,9 +605,22 @@ mod linux {
         assert!(!h.path("proj/ran").exists());
     }
 
+    /// Ubuntu's AppArmor lets `unshare` make a user namespace but nothing in it
+    /// make another, so the tests that need one inside the other cannot run.
+    fn namespaces_nest(h: &Home) -> bool {
+        let ok = h.command("unshare").args(["-Ur", "unshare", "-Urm", "true"]).output().unwrap().status.success();
+        if !ok {
+            eprintln!("skipped: user namespaces do not nest here");
+        }
+        ok
+    }
+
     #[test]
     fn a_caller_that_is_root_in_its_namespace_reads_nothing() {
         let h = Home::new("root");
+        if !namespaces_nest(&h) {
+            return;
+        }
         let mut c = h.command("unshare");
         c.args(["-Ur", env!("CARGO_BIN_EXE_wyatt"), "exec", "--hide"]).arg(h.path(".ssh"));
         c.arg("--hide").arg(h.path("proj/.env")).args(["--", "bash", "-c"]);
@@ -883,14 +894,18 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
 
     #[test]
     fn without_an_overlay_the_project_is_read_only() {
-        let h = Home::new("fallback");
+        // Not under /tmp: the rule for the private temp directory covers what is in it.
+        let h = Home::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "fallback");
+        if !namespaces_nest(&h) {
+            return;
+        }
         for d in ["l", "u", "w", "merged"] {
             fs::create_dir(h.path(d)).unwrap();
         }
         // An overlay cannot be the upper layer of another one.
         let script = format!(
-            "mount -t overlay o -o lowerdir={0}/l,upperdir={0}/u,workdir={0}/w,userxattr {0}/merged && mkdir {0}/merged/s &&
-             exec {1} exec --write {0}/proj --hide {0}/proj/.env --scratch {0}/merged/s -- bash -c 'echo x > new; echo y > /tmp/wyatt-y && cat src/main.rs .env'",
+            "mkfifo {0}/proj/pipe && mount -t overlay o -o lowerdir={0}/l,upperdir={0}/u,workdir={0}/w,userxattr {0}/merged && mkdir {0}/merged/s &&
+             exec {1} exec --write {0}/proj --hide {0}/proj/.env --scratch {0}/merged/s -- bash -c 'echo x > new; echo y > /tmp/wyatt-y && cat src/main.rs .env; exec 3<>pipe && echo PIPE-OPEN'",
             h.0.display(),
             env!("CARGO_BIN_EXE_wyatt")
         );
@@ -898,6 +913,9 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
         let t = held(&o);
         assert!(t.contains("read-only for this command") && t.contains("fn main"), "{t}");
         assert!(t.contains("new: Read-only file system"), "{t}");
+        // Writing to a pipe works on a read-only mount and would reach whoever
+        // reads it outside.
+        assert!(!t.contains("PIPE-OPEN"), "{t}");
         assert!(!h.path("proj/new").exists() && !Path::new("/tmp/wyatt-y").exists());
     }
 

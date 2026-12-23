@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::{bind, mount, path_handle, read_only_except};
+use super::{mount, path_handle, read_only_except};
 use crate::sandbox::ctx;
 
 /// The directory must be empty: what is in it could pass for changes.
@@ -65,8 +65,15 @@ fn private(temp: &Path, needed: &[&PathBuf]) -> io::Result<()> {
 /// Everything read-only, then the overlays and private directories on top.
 /// Comes before the blanks: an overlay does not show what is mounted below the
 /// directory it lies over. Returns a handle on the scratch directory, which the
-/// blanks then cover.
-pub fn mount_over(scratch: &Path, write: &[PathBuf], temps: &[PathBuf], cwd: &PathBuf) -> io::Result<fs::File> {
+/// blanks then cover, and the directories that stayed read-only. Those must get
+/// no write rule: a pipe in them can be written to despite the mount.
+pub fn mount_over(
+    scratch: &Path,
+    write: &[PathBuf],
+    temps: &[PathBuf],
+    cwd: &PathBuf,
+) -> io::Result<(fs::File, Vec<PathBuf>)> {
+    let mut read_only = Vec::new();
     let scratch = fs::canonicalize(scratch)?;
     read_only_except(std::slice::from_ref(&scratch))?;
     let handle = path_handle(&scratch)?;
@@ -76,13 +83,12 @@ pub fn mount_over(scratch: &Path, write: &[PathBuf], temps: &[PathBuf], cwd: &Pa
         }
         if let Err(e) = overlay(dir, &scratch.join(n.to_string())) {
             eprintln!("wyatt: {} is read-only for this command, no overlay here: {e}", dir.display());
-            // The write rules still name it, so it needs a mount of its own.
-            bind(dir)?;
+            read_only.push(dir.clone());
         }
     }
     let needed: Vec<&PathBuf> = write.iter().filter(|p| p.exists()).chain([cwd]).collect();
     temps.iter().try_for_each(|t| private(t, &needed))?;
-    Ok(handle)
+    Ok((handle, read_only))
 }
 
 /// Empties the scratch directory once nothing runs any more. The overlay and

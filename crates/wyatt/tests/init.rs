@@ -182,8 +182,19 @@ fn managed_settings_need_a_binary_the_agent_cannot_replace() {
     let d = Dir::under(Path::new("/var/tmp"), "managed");
     let settings = d.path("managed-settings.json");
     fs::write(&settings, "{\n  \"env\": {}\n}\n").unwrap();
+    // Ubuntu grants user namespaces by path, and these copies have none. Its
+    // profile can be entered by name instead.
+    let restricted = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
+    let restricted = restricted.is_ok_and(|v| v.trim() == "1");
     let managed = |program: &Path, extra: &[&str]| {
-        d.command(program).args(["init", "claude", "--managed"]).args(extra).output().unwrap()
+        let mut c = if restricted {
+            let mut c = d.command(Path::new("aa-exec"));
+            c.args(["-p", "wyatt", "--"]).arg(program);
+            c
+        } else {
+            d.command(program)
+        };
+        c.args(["init", "claude", "--managed"]).args(extra).output().unwrap()
     };
     let target = settings.to_str().unwrap().to_string();
 
