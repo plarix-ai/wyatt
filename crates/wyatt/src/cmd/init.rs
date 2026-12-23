@@ -30,8 +30,14 @@ pub const EVENTS: &[&str] = &[
 /// What ends the command of every hook Wyatt installs.
 pub const HOOK_ARGS: &str = "hook claude-code";
 
-const NOT_COVERED: &str = "Not covered: a repository whose settings set \"disableAllHooks\" turns these hooks off; \
-    `wyatt init claude --managed` installs hooks it cannot turn off.";
+/// The setting that names the program Claude Code runs every shell line with.
+pub const PREFIX_VAR: &str = "CLAUDE_CODE_SHELL_PREFIX";
+/// The only argument of that program. Claude Code splits a prefix at its last
+/// ` -`, so it has to be one flag.
+pub const SHELL_FLAG: &str = "--shell-line";
+
+const NOT_COVERED: &str = "Not covered: a repository whose settings set \"disableAllHooks\" turns these hooks off, or \
+    changes CLAUDE_CODE_SHELL_PREFIX; `wyatt init claude --managed` installs settings it cannot change.";
 
 /// JSON that remembers the order of its keys, so a settings file reads the
 /// same after a change.
@@ -141,9 +147,49 @@ fn is_ours(hook: &Json, args: &str) -> bool {
     hook.get("command").and_then(Json::text).is_some_and(|c| c.ends_with(args) && c.contains("wyatt"))
 }
 
+pub fn is_our_prefix(prefix: &str) -> bool {
+    prefix.ends_with(SHELL_FLAG) && prefix.contains("wyatt")
+}
+
+fn prefix_of(settings: &Json) -> Option<&str> {
+    settings.get("env")?.get(PREFIX_VAR)?.text()
+}
+
+/// Sets the shell prefix. One of the user's own is not replaced.
+fn set_prefix(settings: &mut Json, prefix: &str) -> anyhow::Result<()> {
+    let env = settings.entry("env", Json::Object(Vec::new()))?;
+    let value = env.entry(PREFIX_VAR, Json::str(prefix))?;
+    if value.text() != Some(prefix) && !value.text().is_some_and(is_our_prefix) {
+        refuse_prefix()?;
+    }
+    *value = Json::str(prefix);
+    Ok(())
+}
+
+fn refuse_prefix() -> anyhow::Result<()> {
+    bail!(
+        "{PREFIX_VAR} is already set, and Wyatt needs it to sandbox every command. Nothing was written. \
+         Remove your prefix and run `wyatt init claude` again."
+    )
+}
+
+fn strip_prefix(settings: &mut Json, original: Option<&Json>) {
+    let Json::Object(top) = settings else { return };
+    let Some(at) = top.iter().position(|(k, _)| k == "env") else { return };
+    let Json::Object(env) = &mut top[at].1 else { return };
+    let before = env.len();
+    env.retain(|(k, v)| k != PREFIX_VAR || !v.text().is_some_and(is_our_prefix));
+    if env.is_empty() && before > 0 && original.and_then(|o| o.get("env")).is_none() {
+        top.remove(at);
+    }
+}
+
 /// Takes Wyatt's hooks out, and whatever only held them, unless `original`
 /// shows it was there before.
 pub(crate) fn strip(settings: &mut Json, args: &str, original: Option<&Json>) {
+    if args == HOOK_ARGS {
+        strip_prefix(settings, original);
+    }
     let had = original.and_then(|o| o.get("hooks"));
     let Json::Object(top) = settings else { return };
     let Some(at) = top.iter().position(|(k, _)| k == "hooks") else { return };
@@ -229,12 +275,15 @@ fn warn_about_rivals(settings: &Json) {
     for file in [".claude/settings.json", ".claude/settings.local.json"] {
         if let Ok((_, project)) = read(Path::new(file)) {
             all.extend(rivals(&project));
+            if prefix_of(&project).is_some_and(|p| !is_our_prefix(p)) {
+                println!("warning: {file} sets {PREFIX_VAR}, which replaces Wyatt's here.");
+            }
         }
     }
     for command in all {
         println!(
             "warning: another PreToolUse hook also sees Bash commands: {command}\n         \
-             If it rewrites commands, it and Wyatt can undo each other. Remove it or check what it does."
+             What it puts in place of a command still runs in Wyatt's sandbox."
         );
     }
 }
@@ -339,10 +388,12 @@ fn installed_command(settings: &Json) -> Option<&str> {
 
 /// Whether `text` is exactly what `init` makes of `original`, so that nobody
 /// has edited the file since.
-fn untouched(text: &str, original: &Json, command: &str) -> bool {
+fn untouched(text: &str, original: &Json, command: &str, prefix: Option<&str>) -> bool {
     let mut made = original.clone();
     strip(&mut made, HOOK_ARGS, None);
-    add_hooks(&mut made, EVENTS, command, 30).is_ok() && render(&made).is_ok_and(|m| m == text)
+    add_hooks(&mut made, EVENTS, command, 30).is_ok()
+        && prefix.is_none_or(|p| set_prefix(&mut made, p).is_ok())
+        && render(&made).is_ok_and(|m| m == text)
 }
 
 /// Writes through a symlink, keeps a copy of what was there and keeps the
@@ -427,6 +478,16 @@ fn hook_command(exe: &Path) -> anyhow::Result<String> {
     Ok(format!("'{}' {HOOK_ARGS}", exe.replace('\'', r"'\''")))
 }
 
+/// The prefix is written bare: Claude Code does the quoting, and not in every
+/// place, so the path must not need any.
+fn shell_prefix(exe: &Path) -> anyhow::Result<String> {
+    let exe = exe.to_str().context("the path of the wyatt binary is not UTF-8")?;
+    if exe.contains(|c: char| c.is_whitespace() || "'\"\\$`&|;<>()*?[]{}#~!".contains(c)) {
+        bail!("the path {exe} has a space or a shell character. Move the wyatt binary and run init from there.");
+    }
+    Ok(format!("{exe} {SHELL_FLAG}"))
+}
+
 /// The one file that needs root: says how to get it and writes nothing.
 fn need_root(path: &Path, managed: bool, dry_run: bool, verb: &str) -> anyhow::Result<()> {
     if managed && !dry_run && path == paths::managed_settings() && !root() {
@@ -472,14 +533,20 @@ pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyho
     }
     need_root(&path, managed, dry_run, "init")?;
     let command = hook_command(&exe)?;
+    let prefix = shell_prefix(&exe)?;
     let (old, before) = read(&path)?;
+    // One from the environment would be overridden without a word.
+    if std::env::var(PREFIX_VAR).is_ok_and(|p| !p.is_empty() && !is_our_prefix(&p)) {
+        refuse_prefix()?;
+    }
     if !dry_run {
         prove_sandbox(&exe)?;
     }
     let mut after = before.clone();
-    if !installed(&after, EVENTS, &command) {
+    if !installed(&after, EVENTS, &command) || prefix_of(&after) != Some(&prefix) {
         strip(&mut after, HOOK_ARGS, None);
         add_hooks(&mut after, EVENTS, &command, 30)?;
+        set_prefix(&mut after, &prefix)?;
     }
     let new_file = !path.exists();
     let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
@@ -507,7 +574,8 @@ pub fn remove(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow
     let originals = originals(&path)?;
     let mark = created_mark(&path)?;
     let command = installed_command(&before);
-    let unedited = |original: &Json| command.is_some_and(|c| untouched(&old, original, c));
+    let prefix = prefix_of(&before).filter(|p| is_our_prefix(p));
+    let unedited = |original: &Json| command.is_some_and(|c| untouched(&old, original, c, prefix));
     let changed = if mark.exists() && unedited(&Json::Object(Vec::new())) {
         if dry_run {
             print!("{}:\n{}", path.display(), diff(&old, ""));
