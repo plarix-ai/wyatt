@@ -355,6 +355,32 @@ pub fn decide(p: &Policy, req: &Request, s: &Session, rates: &RateState, now_ms:
     d
 }
 
+/// The strongest extra rule that matches a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    pub verdict: Verdict,
+    pub rule: String,
+    pub reason: String,
+}
+
+/// What the optional policy adds on top of the built-in guard: a deny or an
+/// approve, never an allow. `args` is the raw `tool_input`.
+pub fn overlay(policy: &Policy, tool: &str, args: &Value, labels: &BTreeSet<String>, now_ms: u64) -> Option<Overlay> {
+    let agent =
+        Agent { name: String::new(), uid: None, gid: None, exe: None, token_sha256: None, labels: BTreeSet::new() };
+    let session = Session { labels: labels.clone(), ..Session::default() };
+    let derived = BTreeMap::new();
+    let cx = Ctx { name: tool, agent: &agent, args, derived: &derived, session: &session, now_ms };
+    let rule = policy
+        .rules
+        .iter()
+        .filter(|r| r.effect != Effect::Allow && r.tools.matches(tool) && r.when.eval(&cx))
+        .max_by_key(|r| r.effect)?;
+    let verdict = if rule.effect == Effect::Deny { Verdict::Deny } else { Verdict::Approve };
+    let reason = rule.reason.clone().unwrap_or_else(|| format!("matched rule `{}`", rule.id));
+    Some(Overlay { verdict, rule: rule.id.clone(), reason })
+}
+
 /// Counts the attempt against every rate limit that applies, whatever the verdict.
 pub fn record_attempt(rates: &mut RateState, p: &Policy, agent: &str, d: &Decision, now_ms: u64) {
     for l in p.limits.iter().filter(|l| d.limits.contains(&l.id)) {
