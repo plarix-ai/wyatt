@@ -259,3 +259,24 @@ fn it_is_quick() {
     h.scan(&[], &[]);
     assert!(t.elapsed().as_secs() < 2);
 }
+
+#[test]
+fn a_tracked_private_file_is_named() {
+    let h = Home::new("tracked");
+    h.hook(".claude/settings.json", &EVENTS);
+    h.write("proj/clients.csv", "name\nAda\n");
+    h.write("proj/other.csv", "name\nBob\n");
+    h.write("proj/.agentprivate", "clients.csv\n");
+    let git = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    for args in [&["init", "-q"][..], &["add", "."], &[git[0], git[1], git[2], git[3], "commit", "-qm", "a"]] {
+        let ok = Command::new("git").arg("-C").arg(h.0.join("proj")).args(args).status().unwrap();
+        assert!(ok.success());
+    }
+    let (_, r) = h.json(&[]);
+    let all = titles(&r).join("\n");
+    assert!(all.contains("git tracks 1 hidden or private files (clients.csv)"), "{all}");
+    assert!(r["findings"].to_string().contains("git rm --cached clients.csv"), "{r}");
+    fs::remove_file(h.0.join("proj/.agentprivate")).unwrap();
+    let (_, r) = h.json(&[]);
+    assert!(!titles(&r).join("\n").contains("git tracks"));
+}
