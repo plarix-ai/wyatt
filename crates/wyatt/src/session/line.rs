@@ -2,24 +2,26 @@
 //! command gets into it and what happens to its output.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::process::Command;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
-use wyatt_core::dlp::{Dlp, Findings};
+use serde_json::json;
+use wyatt_core::dlp::{Dlp, Findings, is_high_confidence};
+use wyatt_core::labels::{Masker, Vault};
 
-use super::{Secrets, Turn, dlp};
-use crate::config::Config;
+use super::{Private, Secrets, Turn, cells, dlp, pump, runs};
+use crate::audit::Audit;
+use crate::config::{self, Config, IGNORE_FILES};
 use crate::guard::Run;
-use crate::state::SECRET;
+use crate::state::{self, PRIVATE, SECRET, State};
 use crate::{agents, paths, sandbox, spec};
 
 impl Turn {
@@ -92,6 +94,7 @@ impl Turn {
             out.extend(agent.project_control.iter().map(|f| self.project.join(f)));
         }
         out.extend([".git/hooks", ".git/config"].map(|p| self.project.join(p)));
+        out.extend(IGNORE_FILES.map(|f| self.project.join(f)));
         // Always: the command that brings hostile text in could write it there
         // at once. The agent changes memory with Write and Edit, which label it.
         let (files, dirs) = self.project_memory()?;
@@ -109,9 +112,10 @@ impl Turn {
         run: &Run,
         config: &Config,
         secrets: &Secrets,
+        private: &Private,
     ) -> anyhow::Result<(String, Option<String>)> {
         let exe = std::env::current_exe()?;
-        let writable = self.writable(config)?;
+        let mut writable = self.writable(config)?;
         let mut hide = outermost(secrets.hide.clone());
         if let Some(results) = &self.ctx.own_output {
             hide = open_up(hide, results)?;
@@ -129,36 +133,73 @@ impl Turn {
             hide.retain(|p| !env_files.contains(p));
         }
 
+        let mut read_only = Vec::new();
+        if let Run::Private(named) = run {
+            net = false;
+            hide.retain(|p| !named.contains(p));
+            writable.retain(|w| *w == self.project || self.ctx.scratch.iter().any(|s| *w == paths::canonical(s)));
+            // Git would keep what it is given where nothing can hide it.
+            read_only.push(self.project.join(".git"));
+        }
+
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
-        let protect = existing(self.protected(&writable)?);
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None };
+        read_only.extend(self.protected(&writable)?);
+        let protect = existing(read_only);
+        let sealed = matches!(run, Run::Private(_));
+        let roots = sealed.then(|| writable.clone());
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, sealed };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
         let networked = net.then_some(id);
+        let mut outer: Vec<OsString> = vec![exe.clone().into(), "hook".into(), "clean".into()];
+        outer.extend(["--state".into(), self.state_dir.clone().into()]);
+        outer.extend(["--project".into(), self.project.clone().into()]);
+        outer.extend(["--session".into(), self.ctx.session_id.clone().into()]);
+        if matches!(run, Run::Secrets(_)) {
+            outer.push("--throw-away".into());
+        }
+        for f in env_files {
+            outer.extend(["--env-file".into(), f.into()]);
+        }
+        outer.push("--".into());
         if *run == Run::Brokered {
             // Exec takes the line as one word and checks it again inside.
             args.extend(["--brokered".into(), "--".into(), command.into()]);
-            return Ok((shell_line(&args), networked));
+            outer.append(&mut args);
+            return Ok((shell_line(&outer), networked));
         }
         args.push("--".into());
+        if let Run::Private(named) = run {
+            // The shell and the script are added outside, where the labels are
+            // turned into values: the line the agent keeps holds none.
+            let job = self.private_job(command, named, private, &secrets.hide, roots.unwrap_or_default())?;
+            let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "private".into()];
+            outer.extend(["--state".into(), self.state_dir.clone().into(), "--job".into(), job.into()]);
+            outer.push("--".into());
+            outer.append(&mut args);
+            return Ok((carry_directory(&shell_line(&outer), &self.state_dir.join("tmp")), networked));
+        }
         let inner = match run {
             Run::Secrets(inner) => inner,
             _ => command,
         };
-        args.extend(["bash".into(), "-c".into(), format!("trap 'pwd -P >&9' EXIT\n{inner}").into()]);
-        if matches!(run, Run::Secrets(_)) {
-            let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "secrets".into()];
-            outer.extend(["--state".into(), self.state_dir.clone().into()]);
-            for f in env_files {
-                outer.extend(["--env-file".into(), f.into()]);
-            }
-            outer.push("--".into());
-            outer.append(&mut args);
-            args = outer;
-        }
-        Ok((carry_directory(&shell_line(&args), &self.state_dir.join("tmp")), networked))
+        let hint = *run == Run::Sandbox && !private.files.is_empty();
+        args.extend(["bash".into(), "-c".into(), script(inner, hint).into()]);
+        outer.append(&mut args);
+        Ok((carry_directory(&shell_line(&outer), &self.state_dir.join("tmp")), networked))
     }
+}
+
+/// The command with the trap that reports its directory and, with `hint`, says
+/// why a private file could not be read when it fails.
+pub(super) fn script(command: &str, hint: bool) -> String {
+    let hint = if hint {
+        "; [ $w = 0 ] || echo \"wyatt: private files are hidden from this command; name the one it needs\" >&2"
+    } else {
+        ""
+    };
+    format!("trap 'w=$?; pwd -P >&9{hint}' EXIT\n{command}")
 }
 
 /// Makes `keep` readable inside a hidden directory: hides what lies next to the
@@ -267,30 +308,9 @@ fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// What a line of output becomes before anyone reads it. `None` leaves it as it
+/// What whole lines of output become before anyone reads them. `None` leaves it as it
 /// is, also when it is not text.
 pub type Clean = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
-fn pipe(from: impl Read + Send + 'static, to_stderr: bool, clean: Clean, done: mpsc::Sender<()>) {
-    std::thread::spawn(move || {
-        let mut from = BufReader::new(from);
-        let mut line = Vec::new();
-        while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let cleaned = clean(&String::from_utf8_lossy(&line)).map(String::into_bytes);
-            let clean = cleaned.as_deref().unwrap_or(&line);
-            let written = if to_stderr {
-                io::stderr().write_all(clean)
-            } else {
-                io::stdout().write_all(clean).and_then(|()| io::stdout().flush())
-            };
-            if written.is_err() {
-                break;
-            }
-            line.clear();
-        }
-        let _ = done.send(());
-    });
-}
 
 /// A directory for the writes of one command, removed with all of them.
 struct Scratch(PathBuf);
@@ -324,43 +344,109 @@ impl Drop for Scratch {
     }
 }
 
-/// `wyatt hook secrets`: the outside half of a `wyatt-secrets` command.
-pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) -> anyhow::Result<u8> {
+/// The private values the project knows, to label them in output. `None` without
+/// a vault or private files: there is nothing to look for.
+fn masker(state: &State, project: &Path) -> anyhow::Result<Option<(Masker, Vault)>> {
+    let home = paths::canonical(&paths::home());
+    let config_dir = paths::canonical(&std::path::absolute(paths::config_dir())?);
+    let mut private = config::load(&config_dir, &home, project)?.private_files()?;
+    // What a private command wrote is private too.
+    let ledger = state.ledger()?;
+    let written = ledger.iter().filter(|(_, l)| l.contains_key(PRIVATE)).map(|(p, _)| PathBuf::from(p));
+    private.extend(written.filter(|p| p.starts_with(project) && p.is_file()));
+    let vault = state.vault(project)?;
+    if vault.is_empty() && private.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((Masker::new(&cells(&private, &[])?, &vault), vault)))
+}
+
+/// `text` with labels for private values, saved so they can be put back.
+/// `None` if there is none in it.
+fn mask(known: &Mutex<(Masker, Vault)>, state: &State, project: &Path, text: &str) -> Option<String> {
+    let (masker, vault) = &mut *known.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Cow::Borrowed(_) = masker.mask(vault, text) {
+        return None;
+    }
+    let mut out = String::new();
+    match state.update_vault(project, |v| out = masker.mask(v, text).into_owned()) {
+        Ok(saved) => *vault = saved,
+        // A label nobody saved could not be put back, and the value must not show.
+        Err(e) => out = format!("[wyatt: a line with private values was left out: {e}]\n"),
+    }
+    Some(out)
+}
+
+/// The model saw none of what was cut, but a command may have: the session
+/// counts as holding the secret, as when one shows up in any other output.
+fn keep_record(state: &State, state_dir: &Path, session: &str, found: &Findings) -> anyhow::Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let high: Vec<&str> = found.keys().map(String::as_str).filter(|n| is_high_confidence(n)).collect();
+    if !high.is_empty() {
+        let why = format!("{} showed up in the output of a command", high.join(", "));
+        let mut runs = BTreeMap::new();
+        state.update_session(session, |s| {
+            state::add(&mut s.labels, SECRET, &why);
+            runs = std::mem::take(&mut s.runs);
+        })?;
+        runs::stop(state_dir, &runs)?;
+    }
+    let record = json!({ "event": "output", "session": session, "redacted": found });
+    let record = record.as_object().cloned().unwrap_or_default();
+    Audit::open(state_dir)?.append("hook", record).context("writing the audit log")?;
+    Ok(())
+}
+
+/// `wyatt hook clean`: the outside half of a sandboxed command. With
+/// `throw_away`, a `wyatt-secrets` command.
+pub fn clean_run(
+    state_dir: &Path,
+    project: &Path,
+    session: &str,
+    throw_away: bool,
+    env_files: &[PathBuf],
+    command: &[OsString],
+) -> anyhow::Result<u8> {
     let plain = dlp()?;
     let values = env_values(env_files, &plain)?;
-    let scratch = Scratch::new(state)?;
+    let redactor = plain.with_values(values);
+    let state = State::open(state_dir).with_context(|| format!("opening {}", state_dir.display()))?;
+    let known = masker(&state, project)?.map(Mutex::new);
     let mut command = command.to_vec();
     // After `exec`, which the hook wrote as the second word.
     if command.get(1).is_none_or(|a| a != "exec") {
         anyhow::bail!("not a `wyatt exec` command");
     }
-    command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
-    let redactor = plain.with_values(values);
-    run_cleaned(
-        &command,
-        Arc::new(move |line| match redactor.redact_str(line, &mut Findings::new()) {
+    let scratch = throw_away.then(|| Scratch::new(state_dir)).transpose()?;
+    if let Some(scratch) = &scratch {
+        command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
+    }
+    let found = Mutex::new(Findings::new());
+    let clean = |line: &str| {
+        let redacted = redactor.redact_str(line, &mut found.lock().unwrap_or_else(PoisonError::into_inner));
+        let masked = known.as_ref().and_then(|k| mask(k, &state, project, &redacted));
+        masked.or(match redacted {
             Cow::Borrowed(_) => None,
             Cow::Owned(redacted) => Some(redacted),
-        }),
-    )
+        })
+    };
+    let at_end = || {
+        let found = std::mem::take(&mut *found.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Err(e) = keep_record(&state, state_dir, session, &found) {
+            eprintln!("wyatt: {e:#}");
+        }
+    };
+    let mut c = Command::new(&command[0]);
+    c.args(&command[1..]);
+    pump::run(c, &clean, &at_end).context("running the sandbox")
 }
 
 /// Runs `command` with `clean` between it and whoever reads its output, and
 /// returns its exit code.
 pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting the sandbox")?;
-    let (done, finished) = mpsc::channel();
-    pipe(child.stdout.take().context("stdout")?, false, clean.clone(), done.clone());
-    pipe(child.stderr.take().context("stderr")?, true, clean, done);
-    let status = child.wait()?;
-    // A process left running keeps the pipes open; do not wait for it.
-    for _ in 0..2 {
-        let _ = finished.recv_timeout(Duration::from_millis(500));
-    }
-    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
+    let mut c = Command::new(&command[0]);
+    c.args(&command[1..]);
+    pump::run(c, &*clean, &|| {}).context("running the sandbox")
 }

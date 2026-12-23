@@ -136,3 +136,12 @@ fn redaction_takes_linear_time() {
 fn redaction_of_cut_off_keys_takes_linear_time() {
     redacts_in_linear_time(&["-----BEGIN PRIVATE KEY-----\nAAAAAAAAAAAAAAAAAAAA\n"]);
 }
+
+#[test]
+fn labels_come_back_on_seeded_inputs() {
+    for input in
+        ["id,name\n1,Ada Lovelace\n\0Ada Lovelace [[NAME_1]] ADA", "[[\0]] [[X_99999999999999]] é\u{301}", "", "\0"]
+    {
+        properties::labels(input.as_bytes());
+    }
+}

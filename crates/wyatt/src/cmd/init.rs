@@ -25,6 +25,8 @@ pub const EVENTS: &[&str] = &[
     "InstructionsLoaded",
     "ConfigChange",
     "SessionEnd",
+    "UserPromptSubmit",
+    "MessageDisplay",
 ];
 
 /// What ends the command of every hook Wyatt installs.
@@ -173,13 +175,22 @@ pub(crate) fn strip(settings: &mut Json, args: &str, original: Option<&Json>) {
 pub(crate) fn add_hooks(settings: &mut Json, events: &[&str], command: &str, end_timeout: u64) -> anyhow::Result<()> {
     let hooks = settings.entry("hooks", Json::Object(Vec::new()))?;
     for event in events {
-        let timeout = if *event == "SessionEnd" { end_timeout } else { 30 };
-        let hook = Json::Object(vec![
+        // The screen is never blocked: a failure there leaves the labels.
+        let shows = *event == "MessageDisplay";
+        let timeout = match *event {
+            "SessionEnd" => end_timeout,
+            "MessageDisplay" => 10,
+            _ => 30,
+        };
+        let mut fields = vec![
             ("type".into(), Json::str("command")),
             ("command".into(), Json::str(command)),
             ("timeout".into(), Json::Scalar(timeout.into())),
-            ("onFailure".into(), Json::str("block")),
-        ]);
+        ];
+        if !shows {
+            fields.push(("onFailure".into(), Json::str("block")));
+        }
+        let hook = Json::Object(fields);
         let group = Json::Object(vec![("matcher".into(), Json::str("*")), ("hooks".into(), Json::Array(vec![hook]))]);
         let Json::Array(groups) = hooks.entry(event, Json::Array(Vec::new()))? else {
             bail!("`hooks.{event}` in the settings is not a list");

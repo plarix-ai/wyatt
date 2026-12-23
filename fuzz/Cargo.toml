@@ -24,4 +24,10 @@ path = "fuzz_targets/redactor.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "labels"
+path = "fuzz_targets/labels.rs"
+test = false
+doc = false
+
 [workspace]

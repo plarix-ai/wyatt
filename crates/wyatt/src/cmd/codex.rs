@@ -15,7 +15,7 @@ use crate::paths;
 /// What ends the command of every Codex hook Wyatt installs.
 pub const HOOK_ARGS: &str = "hook codex";
 /// The events that are hooked. All of them must be there.
-pub const EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "SessionStart", "SessionEnd"];
+pub const EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "SessionStart", "SessionEnd", "UserPromptSubmit"];
 const MARKER: &str = "# Added by `wyatt init codex`: commands Wyatt wraps need its state directory.";
 
 pub fn home() -> PathBuf {

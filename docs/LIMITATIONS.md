@@ -16,7 +16,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Detection in output is by pattern.** The redactor knows common token formats, key blocks, credentials in URLs and `key=value` assignments. It misses unknown formats and secrets that are encoded, split or reworded.
 
-**The output of a failed command is not cleaned.** Claude Code lets a hook replace the output of a successful call only. A secret that a failing command prints reaches the model. A high-confidence one still labels the session `secret`.
+**Command output is cleaned line by line.** A line is passed on when it ends, so a prompt or a row of dots without a newline shows when the command ends or the line passes 64 KB. The output of a failed call of any other tool is not cleaned: Claude Code lets a hook replace the output of a successful call only.
 
 **Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped from shell commands. A credential in a variable with an ordinary name is passed on.
 

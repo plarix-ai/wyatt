@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use crate::broker;
+use crate::config::{IGNORE_FILES, IgnoreFile};
 use crate::sandbox::{self, Spec};
 use crate::{paths, secrets};
 
@@ -23,10 +24,22 @@ pub fn hide_secrets(hide: &mut Vec<PathBuf>, show: &[PathBuf]) -> io::Result<()>
     Ok(())
 }
 
+/// What `.agentignore` of the current directory names is hidden, and neither
+/// ignore file can be changed.
+pub fn honour_ignore_files(spec: &mut Spec) -> anyhow::Result<()> {
+    let here = std::env::current_dir()?.canonicalize()?;
+    IgnoreFile::load(&here, IGNORE_FILES[0])?.expand(&mut spec.hide)?;
+    spec.protect.extend(IGNORE_FILES.map(|f| here.join(f)).into_iter().filter(|f| f.exists()));
+    Ok(())
+}
+
 /// Only returns if the command could not be started.
 pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsString], brokered: bool) -> u8 {
     let ready = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state);
     let confined = ready.and_then(|()| {
+        if spec.sealed && !cfg!(target_os = "linux") {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "private files need Linux"));
+        }
         // A brokered command is checked twice: here, and again inside.
         let home = crate::paths::home();
         let broker = brokered.then(|| broker::prepare(command, &home, &mut spec.hide, &spec.write)).transpose()?;

@@ -110,6 +110,7 @@ fn install_keeps_everything_and_uninstall_gives_it_back() {
         "InstructionsLoaded",
         "ConfigChange",
         "SessionEnd",
+        "UserPromptSubmit",
     ] {
         let group = json["hooks"][event].as_array().unwrap().last().unwrap();
         assert_eq!((group["matcher"].as_str(), group["hooks"][0]["onFailure"].as_str()), (Some("*"), Some("block")));
@@ -259,4 +260,25 @@ fn uninstall_takes_only_its_hooks_from_an_edited_file() {
     assert!(d.run(&["uninstall", "claude"]).status.success());
     let now: Value = serde_json::from_str(&d.settings()).unwrap();
     assert_eq!(now, serde_json::json!({ "hooks": {}, "env": { "A": "2" } }));
+}
+
+#[test]
+fn an_install_of_1_0_is_upgraded_once_and_comes_out_whole() {
+    let d = Dir::new("upgrade");
+    assert!(d.run(&["init", "claude"]).status.success());
+    let new = d.settings();
+    let json: Value = serde_json::from_str(&new).unwrap();
+    let screen = &json["hooks"]["MessageDisplay"][0]["hooks"][0];
+    assert_eq!((screen["timeout"].as_u64(), &screen["onFailure"]), (Some(10), &Value::Null));
+
+    // What 1.0.0 wrote: the same file without the two new events.
+    let cut = new.find(",\n    \"UserPromptSubmit\"").unwrap();
+    let end = new.find("\n  },\n  \"alpha\"").unwrap();
+    let old = format!("{}{}", &new[..cut], &new[end..]);
+    fs::write(d.path("home/.claude/settings.json"), &old).unwrap();
+    assert!(d.run(&["init", "claude"]).status.success());
+    assert_eq!(d.settings(), new);
+    assert_eq!(d.settings().matches("hook claude-code").count(), 9);
+    assert!(d.run(&["uninstall", "claude"]).status.success());
+    assert_eq!(d.settings(), SETTINGS);
 }

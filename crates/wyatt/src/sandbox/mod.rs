@@ -71,6 +71,9 @@ pub struct Spec {
     /// the command gets this directory as its `TMPDIR`, and a process left
     /// running stays confined instead of dying.
     pub scratch: Option<PathBuf>,
+    /// Temp directories are private and empty, and every process dies with the
+    /// command. Unlike `scratch`, the `write` directories are really written.
+    pub sealed: bool,
 }
 
 fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {

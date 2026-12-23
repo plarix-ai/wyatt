@@ -373,10 +373,11 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     hide.extend(agent_sockets());
     hide.extend([format!("/run/user/{uid}"), format!("/tmp/tmux-{uid}")].map(PathBuf::from));
     let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).collect();
-    let temps = match &spec.scratch {
-        Some(dir) => scratch::check(dir).and_then(|()| resolve(&scratch::temp_dirs()))?,
-        None => Vec::new(),
-    };
+    if let Some(dir) = &spec.scratch {
+        scratch::check(dir)?;
+    }
+    let own_temps = spec.scratch.is_some() || spec.sealed;
+    let temps = if own_temps { resolve(&scratch::temp_dirs())? } else { Vec::new() };
     // A temp directory given as writable is not one here, and must not stand
     // for the project inside it.
     let is_temp = |p: &PathBuf| fs::canonicalize(p).is_ok_and(|p| temps.contains(&p));
@@ -404,6 +405,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         }
         None => {
             read_only_except(&write)?;
+            scratch::empty(&temps, &write, &cwd)?;
             (None, Vec::new())
         }
     };
@@ -441,7 +443,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         mount(&pts.join("ptmx"), Path::new("/dev/ptmx"), "", libc::MS_BIND, "")?;
     }
     new_session_keyring()?;
-    pidns::enter(changes)?;
+    pidns::enter(changes, spec.sealed)?;
     // Step back in through the new mounts, not through the old directory handle.
     std::env::set_current_dir(&cwd).map_err(ctx(cwd.display()))?;
     close_other_descriptors()?;

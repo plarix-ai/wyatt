@@ -355,3 +355,40 @@ fn the_wrapped_line_runs_inside_codex_s_sandbox() {
     let ran = without.lines().any(|l| l == "ran");
     assert!(without.contains("Read-only file system") && !ran, "it must fail closed: {without}");
 }
+
+/// A project whose `clients.csv` is private.
+fn with_clients(name: &str) -> World {
+    let w = World::new(name);
+    w.write("home/proj/clients.csv", "name,city\nMarta Vexley,Izmir\n");
+    w.write("config/config.yaml", "private: [clients.csv]\n");
+    w
+}
+
+#[test]
+fn the_json_protocol_labels_prompts_and_shows_replies() {
+    let w = with_clients("person");
+    let a = w.ask("p", "prompt", json!({"prompt": "call Marta Vexley"}));
+    assert_eq!((a["decision"].as_str(), a["output"].as_str()), (Some("deny"), Some("call [[NAME_1]]")));
+    assert!(!a.to_string().contains("Vexley"), "{a}");
+    assert_eq!(w.ask("p", "prompt", json!({"prompt": "call [[NAME_1]]"}))["decision"], "allow");
+    let a = w.ask("p", "display", json!({"text": "I called [[NAME_1]]."}));
+    assert_eq!(a["output"], "I called Marta Vexley.");
+    assert_eq!(w.ask("p", "display", json!({"text": "done"})).get("output"), None);
+    let o = w.hook("json", &json!({"event": "prompt", "session": "p", "cwd": w.proj()}).to_string());
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+}
+
+#[test]
+fn codex_blocks_typed_values_and_says_how_to_read_labels() {
+    let w = with_clients("codex-person");
+    let a = w.codex("UserPromptSubmit", json!({"prompt": "call Marta Vexley", "turn_id": "t"}));
+    assert_eq!(a["decision"], "block");
+    assert!(a["reason"].as_str().unwrap().ends_with("call [[NAME_1]]") && !a.to_string().contains("Vexley"), "{a}");
+    assert_eq!(w.codex("UserPromptSubmit", json!({"prompt": "call them", "turn_id": "t"})), Value::Null);
+    let start = w.codex("SessionStart", json!({"source": "startup"}));
+    assert!(start["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("wyatt show"), "{start}");
+
+    w.write("config/config.yaml", "");
+    let start = w.codex("SessionStart", json!({"source": "startup"}));
+    assert!(!start.to_string().contains("wyatt show"), "{start}");
+}

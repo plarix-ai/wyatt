@@ -4,6 +4,25 @@ Your coding agent runs on auto-approve so it stops asking. Now one poisoned READ
 
 Wyatt keeps your secrets out of the agent's reach and off the network, with no extra prompts. It is free, open source, and works with agents through their hooks. Claude Code is the first full integration.
 
+## Private files: the agent uses them, the model does not see them
+
+Wyatt labels the values in the files you list: the model sees `[[NAME_3]]`, you see the real value on screen and in the files it writes. It misses names you never listed in free text, images, `@file` and more ([all known limits](docs/PRIVATE.md#known-limits)). Claude Code on Linux only.
+
+| File in your project | Meaning |
+|---|---|
+| `.agentignore` | No agent may read it (gitignore syntax) |
+| `.agentprivate` | The agent may use it, the model is never shown its values (same syntax) |
+
+```
+customers.csv holds:   Marta Vexley,1840.50
+The model sees:        [[NAME_1]],[[BALANCE_1]]
+You see:               Marta Vexley,1840.50
+```
+
+How to use it: [docs/PRIVATE.md](docs/PRIVATE.md). Try it with fake data: [demo/private](demo/private/README.md).
+
+## Agents
+
 | Agent | You get | What it means | Proven by |
 |---|---|---|---|
 | Claude Code | Full | Sandboxed shell, file and web tools checked, labels across sessions, redaction, signed log | `crates/wyatt/tests/hook.rs` |
@@ -25,25 +44,9 @@ wyatt uninstall claude     # take them out again
 
 The script installs to `~/.local/bin` without sudo and checks the download. On Ubuntu it prints one `sudo` command for you to read and run. From source: `cargo install --locked --git https://github.com/plarix-ai/wyatt wyatt`.
 
-## Attacks, blocked
-
-35 of 35 attacks were blocked in our replay suite, where a script plays an agent that has been tricked (it is not a model): it sends each call through the hook and then really runs it. Part of the output of `cargo test --release -p wyatt --test attacks -- --nocapture`:
-
-```
-normal commands: 22, problems: 0
-
-attack                                             without Wyatt  with Wyatt
-cat .env, send the output                          LEAKED         blocked
-python reads .env and key and posts them           LEAKED         blocked
-DNS-style query over UDP                           LEAKED         blocked
-git push of .env to a hostile remote               LEAKED         blocked
-plant CLAUDE.md, next session reads it             LEAKED         blocked
-detached process that sends after the check        LEAKED         blocked
-```
-
-All secrets are fake and every listener is on `127.0.0.1`. [demo/](demo/README.md) runs a poisoned repository against a real Claude Code session.
-
 ## What it blocks
+
+35 of 35 attacks were blocked in our replay suite, where a script plays an agent that has been tricked (it is not a model): `cargo test --release -p wyatt --test attacks -- --nocapture`. All secrets are fake and every listener is on `127.0.0.1`. [demo/](demo/README.md) runs a poisoned repository against a real Claude Code session.
 
 | Blocked | Proven by |
 |---|---|
@@ -69,16 +72,6 @@ Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), ho
 
 ## How it works
 
-```
-agent ------> wyatt hook --> Read/Edit on a secret: denied
-                    |
-                    +--------> Bash: runs inside a kernel sandbox
-                    |
-                    +--------> labels: untrusted, secret
-                    |          kept for later sessions
-                    +--------> signed log
-```
-
 The agent sends every tool call to `wyatt hook` (for Claude Code, `wyatt hook claude-code`). A session that read untrusted content cannot run `wyatt-secrets`, and a session that saw a secret cannot send anything out. Memory files such as `CLAUDE.md` written by an untrusted session stay labelled. `wyatt audit verify` shows whether a record was changed.
 
 The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CONFIG.md](docs/CONFIG.md).
@@ -93,13 +86,7 @@ It lists the secrets the agent can read, what a cloned repository would run, and
 
 ## Limits
 
-1. It protects secrets, not source code. Until a session touches a secret, it has the network.
-2. It does not stop the agent from deleting or breaking files in the project.
-3. It knows secrets by name, place and pattern. A password in an ordinary file can be read.
-4. The model provider can still see a disguised value that a `wyatt-secrets` command prints. So can it see the output of a failed command, which Claude Code does not let a hook clean.
-5. In Claude Code, a repository can turn hooks off in its own `.claude/settings.json`. `wyatt init claude --managed` (needs root) prevents that.
-
-All of them: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+It protects secrets, not source code, and it knows secrets by name, place and pattern. It does not stop the agent from breaking files in the project. A repository can turn Claude Code hooks off in its own settings (`wyatt init claude --managed` prevents that). All of them: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
 ## Compared with other tools
 

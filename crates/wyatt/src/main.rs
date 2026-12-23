@@ -20,9 +20,10 @@ use clap::{Parser, Subcommand};
 
 /// Lets a coding agent run on auto-approve without leaking your secrets.
 ///
-/// Wyatt hooks into Claude Code. Secret files cannot be read, shell commands
-/// run in a kernel sandbox, and a session that has touched a secret cannot
-/// send anything out. Every decision goes into a signed log.
+/// Wyatt hooks into Claude Code. Secret files cannot be read, private files can
+/// be used without the model seeing their values, shell commands run in a
+/// kernel sandbox, and a session that has touched a secret cannot send
+/// anything out. Every decision goes into a signed log.
 #[derive(Parser)]
 #[command(name = "wyatt", version, max_term_width = 100)]
 struct Cli {
@@ -166,6 +167,34 @@ enum Cmd {
         /// A path, or a session id from `wyatt labels`.
         target: String,
     },
+    /// Print a file or standard input with the private values filled in.
+    Show { file: Option<PathBuf> },
+    /// Replace private values in standard input with labels.
+    Label {
+        /// Treat the input as a private text: also label emails, numbers and the like.
+        #[arg(long, conflicts_with = "table")]
+        text: bool,
+        /// Treat the input as a private table: label every cell.
+        #[arg(long)]
+        table: bool,
+    },
+    /// Name private values, or list their labels.
+    Private {
+        #[command(subcommand)]
+        cmd: PrivateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrivateCmd {
+    /// Make a value private in this project, whatever file it is in.
+    Add { value: String },
+    /// List the private files and the labels of each column.
+    List {
+        /// Print the values too.
+        #[arg(long)]
+        show: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -176,13 +205,30 @@ enum HookCmd {
     Codex,
     /// Answer one event of any agent, in Wyatt's own JSON (docs/ADAPTERS.md).
     Json,
-    /// Run a wyatt-secrets command: throw its writes away and redact the env
-    /// values from its output.
-    Secrets {
+    /// Run a sandboxed command and clean what it prints.
+    Clean {
         #[arg(long)]
         state: PathBuf,
         #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        session: String,
+        /// A wyatt-secrets command: everything it writes is thrown away.
+        #[arg(long)]
+        throw_away: bool,
+        /// Env file whose values are cut from the output.
+        #[arg(long)]
         env_file: Vec<PathBuf>,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// Run a command on private files: fill in the labels it holds, label the
+    /// values in its output and hide the files it wrote.
+    Private {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        job: String,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
@@ -293,9 +339,15 @@ fn main() -> ExitCode {
         } => {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
-                Some(id) => spec::take(&state, &id),
+                Some(id) => spec::take(&state, &id).map_err(anyhow::Error::from),
                 None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
-                    .map(|()| (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        let mut spec =
+                            sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, sealed: false };
+                        cmd::exec::honour_ignore_files(&mut spec)?;
+                        Ok((spec, keep_env))
+                    }),
             };
             Ok(ExitCode::from(match loaded {
                 Ok((mut spec, keep_env)) => {
@@ -303,7 +355,7 @@ fn main() -> ExitCode {
                     cmd::exec::run(spec, &state, &keep_env, &command, brokered)
                 }
                 Err(e) => {
-                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e}");
+                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e:#}");
                     125
                 }
             }))
@@ -311,8 +363,11 @@ fn main() -> ExitCode {
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
         Cmd::Hook { cmd: HookCmd::Codex } => Ok(ExitCode::from(cmd::adapter::codex_hook())),
         Cmd::Hook { cmd: HookCmd::Json } => Ok(ExitCode::from(cmd::adapter::json_hook())),
-        Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
-            session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
+        Cmd::Hook { cmd: HookCmd::Clean { state, project, session, throw_away, env_file, command } } => {
+            session::clean_run(&state, &project, &session, throw_away, &env_file, &command).map(ExitCode::from)
+        }
+        Cmd::Hook { cmd: HookCmd::Private { state, job, command } } => {
+            session::private_run(&state, &job, &command).map(ExitCode::from)
         }
         Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
             ok(cmd::init::install(settings, managed, dry_run))
@@ -329,6 +384,10 @@ fn main() -> ExitCode {
         Cmd::Scan { project, json } => cmd::scan::run(&project, json).and_then(|clean| done(clean, 1)),
         Cmd::Labels { json } => ok(cmd::labels::list(json)),
         Cmd::Trust { target } => ok(cmd::labels::trust(&target)),
+        Cmd::Show { file } => ok(cmd::private::show(file.as_deref())),
+        Cmd::Label { text, table } => ok(cmd::private::label(text, table)),
+        Cmd::Private { cmd: PrivateCmd::Add { value } } => ok(cmd::private::add(&value)),
+        Cmd::Private { cmd: PrivateCmd::List { show } } => ok(cmd::private::list(show)),
         Cmd::Audit { state, cmd } => {
             let state = state.unwrap_or_else(paths::state_dir);
             match cmd {

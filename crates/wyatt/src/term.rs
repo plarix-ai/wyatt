@@ -45,6 +45,13 @@ pub fn verdict(v: &str) -> String {
     }
 }
 
+/// Text from a file can hold escape codes that would drive the terminal, so
+/// every control character but newline and tab is shown as a mark.
+pub fn printable(s: &str) -> String {
+    let mark = |c: char| if c.is_control() && c != '\n' && c != '\t' { '\u{fffd}' } else { c };
+    s.replace("\r\n", "\n").chars().map(mark).collect()
+}
+
 /// Pads to `w` columns, counting characters, not bytes.
 pub fn pad(s: &str, w: usize) -> String {
     let n = s.chars().count();

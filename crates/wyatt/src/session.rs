@@ -4,6 +4,8 @@
 
 mod line;
 mod memory;
+mod private;
+mod pump;
 mod runs;
 
 use std::cell::OnceCell;
@@ -19,8 +21,11 @@ use wyatt_core::dlp::{Dlp, Findings, is_high_confidence};
 use wyatt_core::{Policy, Verdict};
 
 pub use crate::guard::Kind;
-pub use line::secrets_run;
+pub use line::clean_run;
+pub(crate) use private::cells;
+pub use private::private_run;
 
+use self::private::Private;
 use crate::agents::{self, Agent};
 use crate::audit::Audit;
 use crate::config::{self, Config};
@@ -199,6 +204,7 @@ impl Turn {
             p.expand(&mut hide)?;
         }
         hide.retain(|p| !config.show.iter().any(|s| s.covers(p)));
+        config.ignored.expand(&mut hide)?;
         hide.extend(config.private_files()?);
         hide.push(self.config_dir.clone());
         Ok(Secrets { hide: hide.iter().map(|p| paths::canonical(p)).collect() })
@@ -209,7 +215,7 @@ impl Turn {
         if environ || path.starts_with(&self.state_dir) || path.starts_with(&self.config_dir) {
             return true;
         }
-        if config.is_private(path) {
+        if config.ignored.covers(path) || config.is_private(path) {
             return true;
         }
         let named = secrets::classify(path, &self.home).is_some() || config.hide.iter().any(|h| h.covers(path));
@@ -237,7 +243,8 @@ impl Turn {
                 || (w[0] == ".git" && (w[1] == "hooks" || w[1] == "config"))
         });
         let project_file = agents::ALL.iter().flat_map(|a| a.project_control).any(|f| path.ends_with(f));
-        control_name || project_file || self.controls().iter().any(|c| path.starts_with(c))
+        let ignore_file = config::IGNORE_FILES.iter().any(|f| path == self.project.join(f));
+        control_name || project_file || ignore_file || self.controls().iter().any(|c| path.starts_with(c))
     }
 
     /// Every path a tool input names: as written, and as the tool would open it.
@@ -278,7 +285,14 @@ impl Turn {
             .collect()
     }
 
-    fn facts(&self, call: &Call, config: &Config, ledger: &Ledger, secrets: &Secrets) -> anyhow::Result<Facts> {
+    fn facts(
+        &self,
+        call: &Call,
+        config: &Config,
+        ledger: &Ledger,
+        secrets: &Secrets,
+        private: &Private,
+    ) -> anyhow::Result<Facts> {
         let untrusted: Vec<&Path> =
             ledger.iter().filter(|(_, l)| l.contains_key(UNTRUSTED)).map(|(p, _)| Path::new(p)).collect();
         let shown = |p: &Path| Some(p.display().to_string());
@@ -293,6 +307,8 @@ impl Turn {
                 command.contains(&*relative.to_string_lossy())
             };
             facts.reads_untrusted = untrusted.iter().find(mentions).and_then(|p| shown(p));
+            facts.private_files = private.named(command, &self.project, &self.ctx.cwd, &self.home);
+            facts.holds_label = self.state.vault(&self.project)?.holds_label(command);
         } else {
             let mut named = self.named_paths(call);
             if call.kind == Kind::Search {
@@ -301,7 +317,10 @@ impl Turn {
                 }
                 // A search reads everything below its root.
                 let inside = |p: &Path| named.iter().any(|n| p.starts_with(&n.1));
-                facts.secret_path = secrets.hide.iter().find(|h| h.exists() && inside(h)).and_then(|h| shown(h));
+                let found = |h: &&PathBuf| h.exists() && inside(h);
+                facts.private_path = private.open.iter().find(found).and_then(|h| shown(h));
+                let hidden = secrets.hide.iter().filter(|h| !private.open.contains(h));
+                facts.secret_path = hidden.into_iter().find(found).and_then(|h| shown(h));
                 facts.reads_untrusted = untrusted.iter().find(|p| inside(p)).and_then(|p| shown(p));
             }
             let results = self.ctx.own_output.as_ref().filter(|_| call.kind == Kind::Read);
@@ -309,7 +328,9 @@ impl Turn {
             for (written, path) in &named {
                 let own_output = results.as_ref().is_some_and(|r| path.starts_with(r));
                 let secret = |p: &PathBuf| self.holds_secret(p, config, secrets);
-                if !own_output && (secret(written) || secret(path)) {
+                if !own_output && (private.covers(config, written) || private.covers(config, path)) {
+                    facts.private_path = shown(path);
+                } else if !own_output && (secret(written) || secret(path)) {
                     facts.secret_path = shown(path);
                 }
                 if self.is_protected(written) || self.is_protected(path) {
@@ -318,6 +339,9 @@ impl Turn {
                 if call.kind == Kind::Read && untrusted.contains(&path.as_path()) {
                     facts.reads_untrusted = shown(path);
                 }
+            }
+            if call.kind == Kind::Write {
+                facts.holds_label = self.state.vault(&self.project)?.holds_label(&call.input.to_string());
             }
         }
         facts.extra = self.extra_rule(call)?;
@@ -337,11 +361,11 @@ impl Turn {
     }
 
     fn before(mut self, call: &Call) -> anyhow::Result<Reply> {
-        let config = self.config()?;
+        let mut config = self.config()?;
         self.sweep()?;
         let ledger = self.state.ledger()?;
-        let secrets = self.secrets(&config)?;
-        let facts = self.facts(call, &config, &ledger, &secrets)?;
+        let (secrets, private) = self.hidden(&mut config, &ledger)?;
+        let facts = self.facts(call, &config, &ledger, &secrets, &private)?;
         let decision = guard::decide(&call.kind, &call.input, &self.session, &config, &facts);
 
         let mut reply = Reply::default();
@@ -353,7 +377,7 @@ impl Turn {
             if decision.run != Run::AsIs {
                 let command = guard::command(&call.input).unwrap_or_default();
                 self.watch_absent()?;
-                let (line, networked) = self.wrap(command, &decision.run, &config, &secrets)?;
+                let (line, networked) = self.wrap(command, &decision.run, &config, &secrets, &private)?;
                 if let Some(id) = networked {
                     self.remember_run(id, command)?;
                 }
@@ -384,7 +408,8 @@ impl Turn {
         if !found.is_empty() {
             self.record("after", Some(call), json!({ "redacted": found }))?;
         }
-        let output = (!found.is_empty()).then_some(output);
+        let masked = self.mask_private(&mut output);
+        let output = (masked || !found.is_empty()).then_some(output);
         let notes: Vec<String> =
             moved.then(|| QUARANTINED.to_string()).into_iter().chain(self.stopped_note()).collect();
         let note = (!notes.is_empty()).then(|| notes.join("\n"));
@@ -454,7 +479,10 @@ impl Turn {
             self.label(&tainted)?;
         }
         self.record("start", None, json!({ "source": source }))?;
-        Ok(Reply { note: Some(CONTEXT.into()), ..Reply::default() })
+        let mut config = self.config()?;
+        let (_, private) = self.hidden(&mut config, &ledger)?;
+        let note = if private.files.is_empty() { CONTEXT.into() } else { format!("{CONTEXT}\n\n{}", private::CONTEXT) };
+        Ok(Reply { note: Some(note), ..Reply::default() })
     }
 
     fn loaded(mut self, file: &Path) -> anyhow::Result<Reply> {

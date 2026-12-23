@@ -62,6 +62,12 @@ fn private(temp: &Path, needed: &[&PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the temp directories private and empty, but for what the command needs.
+pub fn empty(temps: &[PathBuf], write: &[PathBuf], cwd: &PathBuf) -> io::Result<()> {
+    let needed: Vec<&PathBuf> = write.iter().filter(|p| p.exists()).chain([cwd]).collect();
+    temps.iter().try_for_each(|t| private(t, &needed))
+}
+
 /// Everything read-only, then the overlays and private directories on top.
 /// Comes before the blanks: an overlay does not show what is mounted below the
 /// directory it lies over. Returns a handle on the scratch directory, which the
@@ -86,8 +92,7 @@ pub fn mount_over(
             read_only.push(dir.clone());
         }
     }
-    let needed: Vec<&PathBuf> = write.iter().filter(|p| p.exists()).chain([cwd]).collect();
-    temps.iter().try_for_each(|t| private(t, &needed))?;
+    empty(temps, write, cwd)?;
     Ok((handle, read_only))
 }
 
