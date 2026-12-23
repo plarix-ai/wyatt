@@ -5,7 +5,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, PipeReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -175,6 +175,8 @@ fn start(command: &mut Command) -> io::Result<(std::process::Child, Vec<Stream>)
     command.stdout(out_end);
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::process::CommandExt;
+
         // A group of its own, so a signal to ours reaches it once, through us;
         // and killing us outright kills it.
         command.process_group(0);
