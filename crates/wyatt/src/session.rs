@@ -5,6 +5,7 @@
 mod line;
 mod memory;
 mod private;
+mod pump;
 mod runs;
 
 use std::cell::OnceCell;
@@ -20,7 +21,7 @@ use wyatt_core::dlp::{Dlp, Findings, is_high_confidence};
 use wyatt_core::{Policy, Verdict};
 
 pub use crate::guard::Kind;
-pub use line::secrets_run;
+pub use line::clean_run;
 pub use private::private_run;
 
 use self::private::Private;
