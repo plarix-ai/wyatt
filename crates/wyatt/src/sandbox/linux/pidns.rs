@@ -4,7 +4,8 @@
 //! Three processes run. The caller stays outside and reports the result. Its
 //! child is PID 1 of the namespace and only reaps. The grandchild becomes the
 //! command. PID 1 stays until the last background process is gone, because the
-//! kernel kills the whole namespace when it exits.
+//! kernel kills the whole namespace when it exits. When nothing may outlive the
+//! command, it exits at once, and the caller empties the scratch directory.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -74,7 +75,8 @@ fn end_like(status: libc::c_int) -> ! {
 
 /// Splits into the three processes. Returns only in the one that runs the
 /// command, which the caller must already have put in a new PID namespace.
-pub fn enter() -> io::Result<()> {
+/// Without a scratch directory background processes live on after the command.
+pub fn enter(scratch: Option<File>) -> io::Result<()> {
     let mut ends: [RawFd; 2] = [0; 2];
     // SAFETY: pipe2 fills the two descriptors, which we then own.
     let (read, write) = unsafe {
@@ -84,31 +86,37 @@ pub fn enter() -> io::Result<()> {
     match fork()? {
         0 => {
             drop(read);
-            init(write)
+            init(write, scratch.is_none())
         }
         pid => {
             drop(write);
-            report(pid, read)
+            report(pid, read, scratch)
         }
     }
 }
 
-fn report(init: libc::pid_t, mut read: File) -> ! {
+fn report(init: libc::pid_t, mut read: File, scratch: Option<File>) -> ! {
     forward_signals(init);
     let mut status = [0; 4];
-    if read.read_exact(&mut status).is_ok() {
-        end_like(libc::c_int::from_ne_bytes(status));
+    let result = read.read_exact(&mut status).ok().map(|()| libc::c_int::from_ne_bytes(status));
+    if let (Some(status), None) = (result, &scratch) {
+        end_like(status);
     }
-    // PID 1 ended without a result: its own end is the answer.
-    match wait(init) {
-        Ok((_, status)) => end_like(status),
+    // PID 1 can be waited for only once everything in it is dead.
+    let end = wait(init);
+    if let Some(dir) = scratch {
+        super::scratch::clear(&dir);
+    }
+    // Without a result from the command, the end of PID 1 is the answer.
+    match result.or(end.ok().map(|(_, status)| status)) {
+        Some(status) => end_like(status),
         // SAFETY: _exit has no preconditions.
-        Err(_) => unsafe { libc::_exit(125) },
+        None => unsafe { libc::_exit(125) },
     }
 }
 
 /// PID 1. Returns only in its child.
-fn init(write: File) -> io::Result<()> {
+fn init(write: File, linger: bool) -> io::Result<()> {
     // SAFETY: plain calls; `poll` gets one valid entry.
     unsafe {
         // Whoever kills the caller kills the command with it.
@@ -129,11 +137,11 @@ fn init(write: File) -> io::Result<()> {
             cvt(unsafe { libc::setpgid(0, 0) }.into()).map_err(ctx("setpgid"))?;
             Ok(())
         }
-        child => reap(child, write),
+        child => reap(child, write, linger),
     }
 }
 
-fn reap(command: libc::pid_t, write: File) -> ! {
+fn reap(command: libc::pid_t, write: File, linger: bool) -> ! {
     forward_signals(-1);
     let mut write = Some(write);
     while let Ok((pid, status)) = wait(-1) {
@@ -142,6 +150,9 @@ fn reap(command: libc::pid_t, write: File) -> ! {
         {
             detach(w.as_raw_fd());
             let _ = w.write_all(&status.to_ne_bytes());
+            if !linger {
+                break;
+            }
         }
     }
     // SAFETY: _exit has no preconditions.

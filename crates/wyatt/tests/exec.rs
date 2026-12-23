@@ -23,7 +23,11 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(name: &str) -> Home {
-        let d = std::env::temp_dir().join(format!("wyatt-exec-{name}-{}", std::process::id()));
+        Home::new_in(&std::env::temp_dir(), name)
+    }
+
+    fn new_in(base: &Path, name: &str) -> Home {
+        let d = base.join(format!("wyatt-exec-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         for sub in [".ssh", ".claude", "proj/.claude", "proj/src"] {
             fs::create_dir_all(d.join(sub)).unwrap();
@@ -390,7 +394,10 @@ mod linux {
         let h = Home::new("fds");
         let secret = fs::File::open(h.path("proj/.env")).unwrap();
         let pwd = fs::File::create(h.path("pwd")).unwrap();
-        let (s, p) = (secret.as_raw_fd(), pwd.as_raw_fd());
+        // Numbers out of the way of the ones assigned below.
+        // SAFETY: duplicating our own descriptors.
+        let high = |f: &fs::File| unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 300) };
+        let (s, p) = (high(&secret), high(&pwd));
         let run = |mut c: Command| {
             // SAFETY: dup2 and lseek are async-signal-safe.
             unsafe {
@@ -755,5 +762,150 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
         let o = brokered(&h, "gh pr view 1");
         assert_eq!(o.status.code(), Some(125), "{}", text(&o));
         assert!(!h.path("proj/args").exists());
+    }
+
+    /// `wyatt exec --scratch`, with a new scratch directory that must be
+    /// removable afterwards.
+    fn thrown_away(h: &Home, script: &str) -> Output {
+        let scratch = h.path("scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir_all(h.path(".cache")).unwrap();
+        let mut c = h.wyatt(&["--no-net"]);
+        c.arg("--write").arg(std::env::temp_dir()).arg("--write").arg(h.path(".cache"));
+        let o = c.arg("--scratch").arg(&scratch).args(["--", "bash", "-c", script]).output().unwrap();
+        fs::remove_dir_all(&scratch).expect("the caller can delete the scratch directory");
+        o
+    }
+
+    /// Under /tmp and outside it, where the two are set up differently.
+    fn scratch_homes(name: &str) -> [Home; 2] {
+        [Home::new(name), Home::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), name)]
+    }
+
+    #[test]
+    fn with_scratch_nothing_the_command_writes_survives() {
+        for h in scratch_homes("gone") {
+            let id = std::process::id();
+            let theirs = std::env::temp_dir().join(format!("wyatt-theirs-{id}"));
+            fs::write(&theirs, "outside").unwrap();
+            let o = thrown_away(
+                &h,
+                &format!(
+                    "set -e; test ! -e {theirs}; echo new > new.txt; echo changed > src/main.rs; mkdir -p deep/er
+                     echo d > deep/er/f; echo c > ../.cache/c; echo t > /tmp/wyatt-mine-{id}; echo s > /dev/shm/wyatt-mine-{id}
+                     cat new.txt src/main.rs deep/er/f ../.cache/c /tmp/wyatt-mine-{id} /dev/shm/wyatt-mine-{id} | tr '\\n' ' '
+                     git init -q . && git add -A . ':!.env' && git -c user.name=t -c user.email=t@example.com commit -qm x",
+                    theirs = theirs.display()
+                ),
+            );
+            fs::remove_file(&theirs).unwrap();
+            assert!(o.status.success(), "{}", text(&o));
+            assert!(held(&o).contains("new changed d c t s"), "{}", text(&o));
+            for gone in ["proj/new.txt", "proj/deep", "proj/.git", ".cache/c"] {
+                assert!(!h.path(gone).exists(), "{gone} survived");
+            }
+            for gone in ["/tmp", "/dev/shm"] {
+                assert!(!Path::new(gone).join(format!("wyatt-mine-{id}")).exists(), "{gone}");
+            }
+            assert_eq!(fs::read_to_string(h.path("proj/src/main.rs")).unwrap(), "fn main() {}");
+        }
+    }
+
+    /// An overlay does not show what is mounted below its lower directory, so
+    /// the blanks must be put on top of it.
+    #[test]
+    fn with_scratch_hidden_and_protected_paths_stay_that_way() {
+        for h in scratch_homes("under") {
+            fs::hard_link(h.path(".claude/settings.json"), h.path(".claude/two")).unwrap();
+            let o = thrown_away(
+                &h,
+                "cat .env ../.ssh/id_rsa; rm .env; mv .env e; cat .env e; echo x > .claude/settings.json; echo done",
+            );
+            assert!(held(&o).contains("done"), "{}", text(&o));
+            assert_eq!(fs::read_to_string(h.path("proj/.env")).unwrap(), format!("KEY={SECRET}"));
+            assert_eq!(fs::read_to_string(h.path("proj/.claude/settings.json")).unwrap(), "{}");
+        }
+    }
+
+    /// Host processes whose command line holds `marker`.
+    fn running(marker: &str) -> Vec<i32> {
+        let entry = |e: fs::DirEntry| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let line = fs::read(e.path().join("cmdline")).ok()?;
+            line.split(|b| *b == 0).any(|a| a == marker.as_bytes()).then_some(pid)
+        };
+        fs::read_dir("/proc").unwrap().flatten().filter_map(entry).collect()
+    }
+
+    #[test]
+    fn with_scratch_every_process_is_dead_when_the_command_ends() {
+        let h = Home::new("dead");
+        let marker = format!("wyatt-daemon-{}", std::process::id());
+        let script = format!(
+            "nap='import time; time.sleep(30)'
+             setsid python3 -c \"$nap\" {marker} >/dev/null 2>&1 &
+             (python3 -c \"$nap\" {marker} >/dev/null 2>&1 &)
+             nohup python3 -c \"$nap\" {marker} >/dev/null 2>&1 &
+             sleep 0.2; echo started"
+        );
+        let kill_all = || {
+            for pid in running(&marker) {
+                // SAFETY: processes this test started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        };
+        h.sandboxed(&[], &script);
+        let without = running(&marker).len();
+        kill_all();
+        assert_eq!(without, 3, "control: the processes did not outlive a normal command");
+
+        let o = thrown_away(&h, &script);
+        let left = running(&marker);
+        kill_all();
+        assert!(text(&o).contains("started"), "{}", text(&o));
+        assert!(left.is_empty(), "{left:?} still run");
+    }
+
+    #[test]
+    fn with_scratch_the_wrappers_descriptor_leads_nowhere() {
+        let h = Home::new("nine");
+        let pwd = fs::File::create(h.path("pwd")).unwrap();
+        let p = pwd.as_raw_fd();
+        fs::create_dir(h.path("scratch")).unwrap();
+        let mut c = h.wyatt(&[]);
+        c.arg("--scratch").arg(h.path("scratch")).args(["--", "bash", "-c", "echo leak >&9; echo ran"]);
+        // SAFETY: dup2 is async-signal-safe.
+        unsafe { c.pre_exec(move || if libc::dup2(p, 9) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        let o = c.output().unwrap();
+        assert!(text(&o).contains("ran"), "{}", text(&o));
+        assert_eq!(fs::read_to_string(h.path("pwd")).unwrap(), "");
+    }
+
+    #[test]
+    fn without_an_overlay_the_project_is_read_only() {
+        let h = Home::new("fallback");
+        for d in ["l", "u", "w", "merged"] {
+            fs::create_dir(h.path(d)).unwrap();
+        }
+        // An overlay cannot be the upper layer of another one.
+        let script = format!(
+            "mount -t overlay o -o lowerdir={0}/l,upperdir={0}/u,workdir={0}/w,userxattr {0}/merged && mkdir {0}/merged/s &&
+             exec {1} exec --write {0}/proj --hide {0}/proj/.env --scratch {0}/merged/s -- bash -c 'echo x > new; echo y > /tmp/wyatt-y && cat src/main.rs .env'",
+            h.0.display(),
+            env!("CARGO_BIN_EXE_wyatt")
+        );
+        let o = h.command("unshare").args(["-Urm", "bash", "-c", &script]).output().unwrap();
+        let t = held(&o);
+        assert!(t.contains("read-only for this command") && t.contains("fn main"), "{t}");
+        assert!(t.contains("new: Read-only file system"), "{t}");
+        assert!(!h.path("proj/new").exists() && !Path::new("/tmp/wyatt-y").exists());
+    }
+
+    #[test]
+    fn a_scratch_directory_that_is_not_empty_runs_nothing() {
+        let h = Home::new("full");
+        let o = h.sandboxed(&["--scratch", h.path("proj").to_str().unwrap()], "echo ran");
+        assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+        assert!(!text(&o).contains("ran\n"));
     }
 }

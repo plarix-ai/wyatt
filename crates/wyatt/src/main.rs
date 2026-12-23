@@ -111,6 +111,10 @@ enum Cmd {
         /// use its credential. Checked again inside the sandbox.
         #[arg(long)]
         brokered: bool,
+        /// Throw away everything the command writes. DIR is an empty private
+        /// directory to keep the changes in; delete it afterwards.
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -240,8 +244,8 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
-        Cmd::Exec { hide, protect, write, no_net, keep_env, state, brokered, command } => {
-            let spec = sandbox::Spec { hide, protect, write, net: !no_net };
+        Cmd::Exec { hide, protect, write, no_net, keep_env, state, brokered, scratch, command } => {
+            let spec = sandbox::Spec { hide, protect, write, net: !no_net, scratch };
             Ok(ExitCode::from(cmd::exec::run(
                 spec,
                 &state.unwrap_or_else(paths::state_dir),

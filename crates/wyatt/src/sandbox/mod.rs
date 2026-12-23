@@ -62,6 +62,15 @@ pub struct Spec {
     pub write: Vec<PathBuf>,
     /// Leave the network on.
     pub net: bool,
+    /// An empty private directory, made and deleted by the caller. When set,
+    /// nothing the command writes is visible outside or survives: `write`
+    /// directories are overlays with their changes in here, temp directories
+    /// are private and empty, and every process dies with the command.
+    ///
+    /// macOS has no overlays. Its version makes the `write` directories
+    /// read-only and gives the command a private `TMPDIR`; until then
+    /// `wyatt exec` refuses the flag there.
+    pub scratch: Option<PathBuf>,
 }
 
 fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {

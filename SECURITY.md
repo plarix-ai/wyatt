@@ -50,5 +50,8 @@ What it does not cover:
   config and of any `--body-file`. The user's own global git config is trusted.
   `git pull` only fast-forwards, `git clone` is not brokered, and `git push -u`
   does not record the upstream.
+- `--scratch` throws writes away. If Wyatt is killed with `SIGKILL` the changes
+  stay in the scratch directory until the caller deletes it. Where no overlay
+  can be mounted, the writable directories are read-only instead.
 - WSL2 is not tested. The Windows interop sockets are hidden.
 - In a container that forbids user namespaces or a new `/proc`, nothing runs.

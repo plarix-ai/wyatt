@@ -19,6 +19,7 @@
 //! Any step that fails is an error, and the command does not run.
 
 mod pidns;
+mod scratch;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
@@ -207,6 +208,22 @@ fn refuse_hard_links(paths: &[PathBuf]) -> io::Result<()> {
     }
 }
 
+/// A handle that names a file without opening it.
+fn path_handle(p: &Path) -> io::Result<fs::File> {
+    OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_CLOEXEC).open(p).map_err(ctx(p.display()))
+}
+
+/// The wrapper's file for the working directory is outside the sandbox, so
+/// with throw-away writes it must not take any.
+fn silence_descriptor_nine() -> io::Result<()> {
+    // SAFETY: plain descriptor calls on a number nothing here holds.
+    if unsafe { libc::fcntl(9, libc::F_GETFD) } < 0 {
+        return Ok(());
+    }
+    let null = OpenOptions::new().write(true).open("/dev/null")?;
+    cvt(unsafe { libc::dup2(null.as_raw_fd(), 9) }.into()).map(drop)
+}
+
 /// Where SSH agents listen. Landlock covers them from ABI 9 on.
 fn agent_sockets() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).into_iter().collect();
@@ -324,11 +341,7 @@ fn landlock(write: &[PathBuf]) -> io::Result<()> {
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
     let devices = DEVICES.iter().map(Path::new).filter(|p| p.exists());
     for p in write.iter().map(PathBuf::as_path).chain(devices) {
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(p)
-            .map_err(ctx(format_args!("writable path {}", p.display())))?;
+        let f = path_handle(p).map_err(ctx("writable path"))?;
         let allowed = if f.metadata()?.is_dir() { writes } else { writes & (FS_WRITE_FILE | FS_TRUNCATE) };
         let rule = PathRule { allowed, fd: f.as_raw_fd() };
         // SAFETY: valid ruleset fd, rule type 1 (path beneath) and an initialised rule.
@@ -355,11 +368,20 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
 
     let mut hide = spec.hide.clone();
     hide.push(state.to_path_buf());
+    hide.extend(spec.scratch.clone());
     hide.extend(SOCKETS.iter().map(PathBuf::from));
     hide.extend(agent_sockets());
     hide.extend([format!("/run/user/{uid}"), format!("/tmp/tmux-{uid}")].map(PathBuf::from));
     let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).collect();
-    let (hidden, protect, write) = (resolve(&hide)?, resolve(&spec.protect)?, resolve(&spec.write)?);
+    let temps = match &spec.scratch {
+        Some(dir) => scratch::check(dir).and_then(|()| resolve(&scratch::temp_dirs()))?,
+        None => Vec::new(),
+    };
+    // A temp directory given as writable is not one here, and must not stand
+    // for the project inside it.
+    let is_temp = |p: &PathBuf| fs::canonicalize(p).is_ok_and(|p| temps.contains(&p));
+    let writable: Vec<PathBuf> = spec.write.iter().filter(|p| !is_temp(p)).cloned().collect();
+    let (hidden, protect, write) = (resolve(&hide)?, resolve(&spec.protect)?, resolve(&writable)?);
     if let Some(p) = hidden.iter().find(|p| cwd.starts_with(p)) {
         let msg = format!("the current directory is inside the hidden path {}", p.display());
         return Err(io::Error::other(msg));
@@ -371,21 +393,33 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     if !spec.net {
         loopback_up().map_err(ctx("loopback"))?;
     }
-    read_only_except(&write)?;
-    for p in &pinned {
+    // Held open, from inside the namespace: its directory may be under a temp
+    // directory that is about to be made private.
+    let blank = path_handle(&blank)?;
+    let blank_at = PathBuf::from(format!("/proc/self/fd/{}", blank.as_raw_fd()));
+    let changes = match &spec.scratch {
+        Some(dir) => Some(scratch::mount_over(dir, &write, &temps, &cwd)?),
+        None => {
+            read_only_except(&write)?;
+            None
+        }
+    };
+    // A private temp directory takes what was in the shared one out of reach.
+    let there = |p: &&PathBuf| fs::symlink_metadata(p).is_ok();
+    for p in pinned.iter().filter(there) {
         bind(p)?;
     }
-    for p in &links {
+    for p in links.iter().filter(there) {
         pin_link(p)?;
     }
-    for p in &protect {
+    for p in protect.iter().filter(there) {
         bind(p)?;
         set_read_only(p, true, true)?;
     }
     // Files first: the blank lives in the state directory, which is hidden too.
-    let (dirs, files): (Vec<_>, Vec<_>) = hidden.iter().partition(|p| p.is_dir());
+    let (dirs, files): (Vec<_>, Vec<_>) = hidden.iter().filter(there).partition(|p| p.is_dir());
     for p in files {
-        mount(&blank, p, "", libc::MS_BIND, "")?;
+        mount(&blank_at, p, "", libc::MS_BIND, "")?;
         set_read_only(p, true, false)?;
     }
     for p in dirs {
@@ -394,7 +428,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     }
     // Shared memory of its own, unless the work itself lives there.
     let shm = Path::new("/dev/shm");
-    if shm.is_dir() && !write.iter().chain([&cwd]).any(|p| p.starts_with(shm)) {
+    if spec.scratch.is_none() && shm.is_dir() && !write.iter().chain([&cwd]).any(|p| p.starts_with(shm)) {
         mount(Path::new("wyatt"), shm, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "mode=1777")?;
     }
     // A private set of terminals: the user's own ones disappear from /dev/pts.
@@ -404,9 +438,12 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         mount(&pts.join("ptmx"), Path::new("/dev/ptmx"), "", libc::MS_BIND, "")?;
     }
     new_session_keyring()?;
-    pidns::enter()?;
+    pidns::enter(changes)?;
     // Step back in through the new mounts, not through the old directory handle.
     std::env::set_current_dir(&cwd).map_err(ctx(cwd.display()))?;
     close_other_descriptors()?;
-    landlock(&spec.write)
+    if spec.scratch.is_some() {
+        silence_descriptor_nine()?;
+    }
+    landlock(&[&spec.write[..], &temps].concat())
 }
