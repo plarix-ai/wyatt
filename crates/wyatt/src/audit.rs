@@ -14,6 +14,8 @@
 //! writes its line, so a second daemon pointed at the same state directory
 //! by mistake cannot fork the chain.
 
+#![allow(dead_code)] // the hook takes this over
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;

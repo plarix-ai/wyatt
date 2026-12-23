@@ -1,13 +1,12 @@
 mod audit;
-mod client;
+mod broker;
 mod clock;
 mod cmd;
-mod drivers;
+mod guard;
 mod paths;
-mod peer;
-mod proto;
 mod sandbox;
-mod server;
+mod secrets;
+mod state;
 mod term;
 
 use std::path::PathBuf;
@@ -15,17 +14,14 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Runtime policy enforcement for AI agents.
+/// Lets a coding agent run on auto-approve without leaking your secrets.
 ///
-/// Wyatt sits between an agent and its tools. It decides every call from a
-/// policy file, runs the allowed ones itself (sandboxed), and keeps a signed
-/// audit log of what was asked, what was decided and what happened.
+/// Wyatt hooks into Claude Code. Secret files cannot be read, shell commands
+/// run in a kernel sandbox, and a session that has touched a secret cannot
+/// send anything out. Every decision goes into a signed log.
 #[derive(Parser)]
 #[command(name = "wyatt", version, max_term_width = 100)]
 struct Cli {
-    /// Control socket of the daemon [env: WYATT_CONTROL]
-    #[arg(long, global = true, value_name = "PATH")]
-    control: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -88,8 +84,6 @@ enum Cmd {
         #[arg(short, default_value_t = 200_000)]
         n: usize,
     },
-    /// Make a random agent token and the hash to put in the policy.
-    Token,
     /// Run a command that cannot read your secrets.
     ///
     /// The kernel enforces every limit, for the command and all its children.
@@ -130,81 +124,52 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
-    /// Run the daemon.
-    Serve {
-        /// Policy file [env: WYATT_POLICY, default: ./wyatt.yaml]
-        #[arg(short, long)]
-        policy: Option<PathBuf>,
-        /// Agent socket [env: WYATT_SOCKET]
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        /// Control socket, owner only [env: WYATT_CONTROL]
-        #[arg(long)]
-        control: Option<PathBuf>,
-        /// Directory for the audit log and its key [env: WYATT_STATE]
-        #[arg(long)]
-        state: Option<PathBuf>,
-        /// Permissions of the agent socket, in octal. Peers are still checked
-        /// against the policy's identity bindings.
-        #[arg(long, default_value = "660", value_parser = octal)]
-        socket_mode: u32,
-        /// Let members of this group use the control socket. Approvals are
-        /// made in the name of the user who connects, so approvers named in
-        /// the policy need this. Never use a group agents belong to.
-        #[arg(long)]
-        control_group: Option<String>,
+    /// Install Wyatt into an agent. Safe to run again.
+    Init {
+        #[command(subcommand)]
+        agent: AgentCmd,
     },
-    /// Show what the running daemon is doing.
-    Status {
+    /// Take Wyatt out of an agent and restore its settings.
+    Uninstall {
+        #[command(subcommand)]
+        agent: AgentCmd,
+    },
+    /// Report what your agent could leak today. Reads only, sends nothing.
+    Scan {
+        /// Project to look at.
+        #[arg(default_value = ".")]
+        project: PathBuf,
         #[arg(long)]
         json: bool,
     },
-    /// List sessions with their labels and call counts.
-    Sessions {
+    /// List sessions and files that carry a label, and why.
+    Labels {
         #[arg(long)]
         json: bool,
     },
-    /// List calls waiting for a human.
-    Approvals {
-        #[arg(long)]
-        json: bool,
+    /// Remove the labels from a file or a session after you checked it.
+    Trust {
+        /// A path, or a session id from `wyatt labels`.
+        target: String,
     },
-    /// Let a waiting call run.
-    Approve { id: u64 },
-    /// Refuse a waiting call.
-    Deny {
-        id: u64,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Kill switch: deny every call and kill running tools until unfrozen.
-    Freeze {
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Lift the kill switch.
-    Unfreeze,
-    /// Load the policy file again. A file with errors is refused and the
-    /// current policy stays.
-    Reload,
 }
 
 #[derive(Subcommand)]
 enum HookCmd {
-    /// PreToolUse and PostToolUse hook for Claude Code.
-    ClaudeCode {
-        /// Agent name in the policy.
-        #[arg(long, default_value = "claude-code")]
-        agent: String,
-        /// Agent socket [env: WYATT_SOCKET]
+    /// Answer one Claude Code hook event from standard input.
+    ClaudeCode,
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Claude Code.
+    Claude {
+        /// Settings file to change [default: $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json]
         #[arg(long)]
-        socket: Option<PathBuf>,
-        /// When the policy allows a call, skip Claude Code's own prompt.
+        settings: Option<PathBuf>,
+        /// Print the change and write nothing.
         #[arg(long)]
-        auto_allow: bool,
-        /// Print the settings.json block that installs this hook, then exit.
-        #[arg(long)]
-        print_settings: bool,
+        dry_run: bool,
     },
 }
 
@@ -245,13 +210,8 @@ fn done(ok: bool, fail: u8) -> anyhow::Result<ExitCode> {
     Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(fail) })
 }
 
-fn octal(s: &str) -> Result<u32, String> {
-    u32::from_str_radix(s.trim_start_matches("0o"), 8).map_err(|_| format!("`{s}` is not an octal mode like 660"))
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let control = cli.control.unwrap_or_else(paths::control_socket);
     let ok = |r: anyhow::Result<()>| r.map(|()| ExitCode::SUCCESS);
     let res = match cli.cmd {
         Cmd::Check { policy, strict, json } => {
@@ -276,22 +236,16 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
-        Cmd::Token => ok(cmd::policy::token()),
         Cmd::Exec { hide, protect, write, no_net, keep_env, state, command } => {
             let spec = sandbox::Spec { hide, protect, write, net: !no_net };
             Ok(ExitCode::from(cmd::exec::run(&spec, &state.unwrap_or_else(paths::state_dir), &keep_env, &command)))
         }
-        Cmd::Hook { cmd: HookCmd::ClaudeCode { agent, socket, auto_allow, print_settings } } => {
-            if print_settings {
-                println!("{}", cmd::hook::settings());
-                Ok(ExitCode::SUCCESS)
-            } else {
-                let socket = socket.unwrap_or_else(paths::agent_socket);
-                let token = std::env::var("WYATT_TOKEN").ok().filter(|t| !t.is_empty());
-                let o = cmd::hook::Opts { socket: &socket, agent: &agent, token, auto_allow };
-                Ok(ExitCode::from(cmd::hook::claude_code(&o)))
-            }
-        }
+        Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
+        Cmd::Init { agent: AgentCmd::Claude { settings, dry_run } } => ok(cmd::init::install(settings, dry_run)),
+        Cmd::Uninstall { agent: AgentCmd::Claude { settings, dry_run } } => ok(cmd::init::remove(settings, dry_run)),
+        Cmd::Scan { project, json } => cmd::scan::run(&project, json).and_then(|clean| done(clean, 1)),
+        Cmd::Labels { json } => ok(cmd::labels::list(json)),
+        Cmd::Trust { target } => ok(cmd::labels::trust(&target)),
         Cmd::Audit { state, cmd } => {
             let state = state.unwrap_or_else(paths::state_dir);
             match cmd {
@@ -302,23 +256,6 @@ fn main() -> ExitCode {
                 AuditCmd::Show { seq } => ok(cmd::audit::show(&state, seq)),
             }
         }
-        Cmd::Serve { policy, socket, control, state, socket_mode, control_group } => server::serve(server::Config {
-            policy: policy.unwrap_or_else(paths::policy),
-            socket: socket.unwrap_or_else(paths::agent_socket),
-            control: control.unwrap_or_else(paths::control_socket),
-            state_dir: state.unwrap_or_else(paths::state_dir),
-            socket_mode,
-            control_group,
-        })
-        .map(|()| ExitCode::SUCCESS),
-        Cmd::Status { json } => ok(cmd::ops::status(&control, json)),
-        Cmd::Sessions { json } => ok(cmd::ops::sessions(&control, json)),
-        Cmd::Approvals { json } => ok(cmd::ops::approvals(&control, json)),
-        Cmd::Approve { id } => ok(cmd::ops::answer(&control, id, true, None)),
-        Cmd::Deny { id, reason } => ok(cmd::ops::answer(&control, id, false, reason)),
-        Cmd::Freeze { reason } => ok(cmd::ops::freeze(&control, reason)),
-        Cmd::Unfreeze => ok(cmd::ops::unfreeze(&control)),
-        Cmd::Reload => ok(cmd::ops::reload(&control)),
     };
     match res {
         Ok(code) => code,

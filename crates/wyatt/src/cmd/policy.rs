@@ -1,5 +1,4 @@
-//! Offline policy tools: check, eval, test, bench and token. None of them
-//! need a running daemon.
+//! Offline policy tools: check, eval, test and bench.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -7,10 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, bail};
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use wyatt_core::check::{self, Level};
 use wyatt_core::dlp::Findings;
 use wyatt_core::engine::{self, Decision, Request, Verdict};
@@ -311,17 +308,6 @@ pub fn bench(policy: &Path, agent: &str, tool: &str, args: Value, n: usize) -> a
         us(times[n - 1])
     );
     println!("{}", dim("engine only: no socket, audit write or tool run"));
-    Ok(())
-}
-
-pub fn token() -> anyhow::Result<()> {
-    let mut b = [0u8; 32];
-    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    let t = format!("wyt_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b));
-    let h = hex::encode(Sha256::digest(t.as_bytes()));
-    println!("{}  {t}", dim("token "));
-    println!("{}  token_sha256: {h}", dim("policy"));
-    println!("{}", dim("Give the token to the agent (for example as WYATT_TOKEN). Only the hash goes in the policy."));
     Ok(())
 }
 

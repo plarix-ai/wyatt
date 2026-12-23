@@ -51,6 +51,7 @@ pub fn pad(s: &str, w: usize) -> String {
     if n >= w { s.to_string() } else { format!("{s}{}", " ".repeat(w - n)) }
 }
 
+#[allow(dead_code)] // for `wyatt labels`
 pub fn ago(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
