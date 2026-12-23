@@ -56,7 +56,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), and some containers block them too. The command then does not run and Wyatt exits 125.
 
-**It hides the paths it is given, not every copy.** A secret that is also in another file, a hard link elsewhere or the git history can be read there.
+**It hides known secret places and the paths you give, not every copy.** A secret that is also in another file, a hard link elsewhere or the git history can be read there.
 
 **`--protect` holds the file, not its parent directories.** Inside a `--write` directory, a command can rename a parent of the protected path and put a new file in its place. Protect the topmost directory (`proj/.claude`, not `proj/.claude/settings.json`).
 

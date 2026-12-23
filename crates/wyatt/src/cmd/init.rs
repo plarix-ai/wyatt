@@ -323,7 +323,7 @@ pub(crate) fn root() -> bool {
 pub(crate) fn prove_sandbox(exe: &Path) -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("wyatt-proof-{}-{}", std::process::id(), clock::now_ms()));
     let mut c = Command::new(exe);
-    c.arg("exec").arg("--state").arg(&dir).args(["--no-net", "--", "true"]);
+    c.arg("exec").arg("--state").arg(&dir).args(["--no-net", "--expose-secrets", "--", "true"]);
     let id = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
     if let (true, Some(uid), Some(gid)) = (root(), id("SUDO_UID"), id("SUDO_GID")) {
         c.uid(uid).gid(gid);

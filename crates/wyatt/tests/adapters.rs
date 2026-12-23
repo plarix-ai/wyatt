@@ -306,20 +306,22 @@ fn init_codex_installs_and_uninstall_restores() {
 }
 
 #[test]
-fn exec_hides_found_secrets_from_an_agent_without_hooks() {
+fn exec_typed_by_hand_hides_secrets_unless_told_not_to() {
     let w = World::new("exec");
     w.write("home/.codex/auth.json", "AGENT-LOGIN");
+    let script = "cat .env; cat ../.ssh/id_rsa; cat ../.codex/auth.json; echo ran";
+    assert!(w.run(script).contains(SECRET), "control");
     let run = |args: &[&str]| {
         let mut c = w.command(WYATT);
-        c.arg("exec").args(args).args(["--", "bash", "-c", "cat .env ../.ssh/id_rsa ../.codex/auth.json; echo ran"]);
+        c.arg("exec").args(args).args(["--", "bash", "-c", script]);
         text(&c.output().unwrap())
     };
-    assert!(run(&[]).contains(SECRET), "control");
-    let out = run(&["--secrets"]);
-    assert!(out.contains("ran") && !out.contains(SECRET) && !out.contains("AGENT-LOGIN"), "{out}");
+    let plain = run(&[]);
+    assert!(plain.contains("ran") && !plain.contains(SECRET) && !plain.contains("AGENT-LOGIN"), "{plain}");
     let login = w.path("home/.codex/auth.json").display().to_string();
-    let out = run(&["--secrets", "--show", &login]);
+    let out = run(&["--show", &login]);
     assert!(!out.contains(SECRET) && out.contains("AGENT-LOGIN"), "{out}");
+    assert!(run(&["--expose-secrets"]).contains(SECRET));
 }
 
 /// The line the hook hands Codex, run inside Codex's own `workspace-write`

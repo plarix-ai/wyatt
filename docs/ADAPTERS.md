@@ -77,15 +77,16 @@ Gaps, checked against Codex 0.174.0:
 
 ```
 cd your-project
-wyatt exec --secrets --show ~/.codex/auth.json \
+wyatt exec --show ~/.codex/auth.json \
     --write . --write ~/.codex --write /tmp \
     -- codex --sandbox danger-full-access
 ```
 
 The kernel holds the agent and everything it starts to these limits:
 
-- `--secrets` hides every secret `wyatt scan` finds, and `--hide` adds more. Without one of them, nothing is hidden.
-- `--show` leaves one of them readable. An agent usually needs its own login.
+- Every secret `wyatt scan` finds is hidden: keys, tokens and env files. `--hide` adds more.
+- `--show` leaves one of them readable, for example the agent's own login, or a `.env` your dev server needs.
+- `--expose-secrets` turns the hiding off. Then only `--hide` paths are hidden.
 - Only `--write` directories can be written. Name the agent's own data directories, or it will not start. `opencode` needs `~/.local/share/opencode`, `~/.local/state`, `~/.cache` and `~/.config/opencode`.
 - Environment variables that look like secrets are removed. `--keep-env NAME` passes one on, for example your API key.
 
