@@ -21,6 +21,7 @@ use wyatt_core::{Policy, Verdict};
 
 pub use crate::guard::Kind;
 pub use line::secrets_run;
+pub(crate) use private::cells;
 pub use private::private_run;
 
 use self::private::Private;
