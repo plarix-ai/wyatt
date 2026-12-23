@@ -515,3 +515,17 @@ fn questions_for_the_person_are_not_answered() {
         assert!(w.pre("s", tool, json!({}))["permissionDecision"].is_null(), "{tool}");
     }
 }
+
+#[test]
+fn the_command_line_stays_short_when_there_are_many_memory_files() {
+    let w = World::new("long");
+    for i in 0..500 {
+        let dir = w.path(&format!("home/.claude/skills/skill-{i}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "x").unwrap();
+    }
+    w.pre("s", "WebFetch", json!({}));
+    let line = w.rewrite("s", "true");
+    assert!(line.len() < 4000, "{} bytes", line.len());
+    assert!(w.shell(&line).status.success());
+}

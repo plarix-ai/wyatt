@@ -508,7 +508,9 @@ impl Hook {
         if self.session.has(UNTRUSTED) {
             out.extend(self.memory_files()?);
         }
-        Ok(out)
+        // The rest cannot be written anyway, and every path lengthens the line.
+        out.retain(|p| writable.iter().any(|w| p.starts_with(w)));
+        Ok(outermost(out))
     }
 
     /// The shell line that runs the command inside `wyatt exec`.
@@ -516,7 +518,7 @@ impl Hook {
         let exe = std::env::current_exe()?;
         let command = self.event.tool_input["command"].as_str().unwrap_or_default();
         let writable = self.writable(config)?;
-        let mut hide = secrets.hide.clone();
+        let mut hide = outermost(secrets.hide.clone());
         let mut keep_env = config.keep_env.clone();
         let mut net = !self.session.has(SECRET);
         let mut env_files = Vec::new();
@@ -679,6 +681,13 @@ fn dlp() -> anyhow::Result<Dlp> {
 /// Detectors whose match is a credential for certain, not a guess by name.
 fn is_high_confidence(detector: &str) -> bool {
     !matches!(detector, "secret_assignment" | "card_number" | "jwt" | "connection_string")
+}
+
+/// Drops paths that lie inside another path of the list.
+fn outermost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths.dedup_by(|inner, outer| inner.starts_with(&*outer));
+    paths
 }
 
 /// One shell word that stands for exactly these bytes.
