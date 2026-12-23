@@ -10,6 +10,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -358,6 +359,28 @@ fn other_ignore_files(p: &Places) -> Option<Finding> {
     Some(Finding { severity: Severity::Low, title, fix })
 }
 
+/// Hidden or private files that git tracks: its history keeps them in a form no
+/// sandbox can hide.
+fn tracked_files(p: &Places) -> Option<Finding> {
+    if !p.project.join(".git").exists() {
+        return None;
+    }
+    let config = crate::config::load(&p.config, &p.home, &p.project).ok()?;
+    let listed = Command::new("git").arg("-C").arg(&p.project).args(["ls-files", "-z"]).output().ok()?;
+    let names: Vec<String> = listed
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(|n| p.project.join(std::ffi::OsStr::from_bytes(n)))
+        .filter(|f| config.is_hidden(f) || config.is_private(f))
+        .map(|f| clean(&f.strip_prefix(&p.project).unwrap_or(&f).to_string_lossy()))
+        .collect();
+    let first = names.first()?;
+    let title = format!("git tracks {} hidden or private files ({})", names.len(), list(&names));
+    let fix = format!("Run: git rm --cached {first}. The history still holds the old content; rewrite it to remove it");
+    Some(Finding { severity: Severity::Medium, title, fix })
+}
+
 fn report(p: &Places) -> anyhow::Result<Report> {
     let mut findings = Vec::new();
     let mut load = |path: PathBuf| {
@@ -434,6 +457,7 @@ fn report(p: &Places) -> anyhow::Result<Report> {
         findings.push(Finding { severity: Severity::Medium, title, fix: INIT_FIX.into() });
     }
     findings.extend(other_ignore_files(p));
+    findings.extend(tracked_files(p));
     // Stable, so the order above decides among equals.
     findings.sort_by_key(|f| (f.severity, !f.title.contains("disableAllHooks")));
 

@@ -61,6 +61,7 @@ Of a table Wyatt cannot read, such as `.xlsx`, nothing is known, so every word o
 | One bit at a time through exit codes | `grep -q Smith clients.csv` fails or succeeds, and the model learns whether Smith is a client |
 | Spacing or choice between words the model wrote | A command prints "high" if a balance is over 1000 and "low" if not. Both words are the model's own, so they are not labeled |
 | Values written as punctuation | A command turns every letter of a name into a punctuation mark, which is never labeled. It takes a model that wants to leak |
+| git | A hidden or private file that git tracks. In every sandboxed command Wyatt marks it `-diff`, so `git diff`, `log -p`, `show`, `grep` and `format-patch` print "Binary files differ". `git diff --text`, `git show HEAD:file`, `git cat-file` and reading `.git/objects` directly print it; so does a `.gitattributes` in the repository that sets `diff` for it, and a repository whose `.git` is a file (a worktree or submodule). `wyatt scan` names tracked files; `git rm --cached` stops tracking, but the history keeps the content |
 | Encodings outside private commands | A script of yours once saved a name as base64 in an ordinary file. `cat` of that file shows the base64, and it is not labeled |
 
 So this keeps values out of normal work. It does not stop a model that sets out to get them one bit at a time.
