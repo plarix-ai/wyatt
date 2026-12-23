@@ -18,15 +18,17 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Not a prompt injection detector.** Wyatt assumes the agent will be manipulated and limits what it can then do.
 
+## Agents
+
+**Protection depends on what the agent's hooks allow.** Wyatt sees only the tool calls the agent sends to it. Claude Code is the full integration. A program without hooks can only be given `wyatt exec`, which hides the paths you name and can cut the network, with no labels and no tool checks.
+
+**Only tool calls go through the hook.** Commands you type yourself, other hooks, MCP server processes and plugins run with your access. Wyatt decides whether the model may call an MCP tool; it does not sandbox the server behind it.
+
 ## Claude Code
 
-**Claude Code only.** Codex, Cursor and other agents are not covered.
-
-**The hook can be turned off by settings.** Wyatt stops the agent from editing your agent settings. It does not control settings that arrive with a repository: a project's `.claude/settings.json` with `"disableAllHooks": true` overrides user settings and turns Wyatt off there. Read the `.claude` folder of a repository you do not trust before you open it.
+**The hook can be turned off by settings.** Wyatt stops the agent from editing your agent settings. A repository you open can still carry a `.claude/settings.json` with `"disableAllHooks": true`, which overrides user settings. Install with `wyatt init claude --managed` (needs root), which a project cannot override.
 
 **Needs Claude Code 2.1.295 or later.** A hook that crashes or times out blocks the tool only when `onFailure: "block"` is honoured. Older versions ignore it and run the tool.
-
-**Only tool calls go through the hook.** Commands you type after `!`, other hooks, MCP server processes and plugins run with your access. Wyatt decides whether the model may call an MCP tool; it does not sandbox the server behind it.
 
 ## Labels
 

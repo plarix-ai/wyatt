@@ -8,7 +8,7 @@ authors:
     alias: CipherDriftX
     website: "https://www.aryanhaghighi.com"
 repository-code: "https://github.com/plarix-ai/wyatt"
-abstract: "A Claude Code hook that keeps a coding agent on auto-approve from leaking secrets: kernel sandbox for shell commands, labels that persist across sessions, and a signed audit log."
+abstract: "Keeps an agent on auto-approve from leaking secrets: kernel sandbox for shell commands, labels that persist across sessions, and a signed audit log."
 keywords:
   - "AI agents"
   - "agent security"

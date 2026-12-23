@@ -1,6 +1,6 @@
 # Wyatt design
 
-Wyatt lets a developer run a coding agent on auto-approve. It makes sure the agent cannot leak secrets, in this session or the next one.
+Wyatt is free, open source software for any agent that runs on auto-approve. It makes sure the agent cannot leak secrets, in this session or the next one. An agent connects through its hooks. Claude Code is the first full integration, and the rest of this document describes it.
 
 Nothing runs in the background. Claude Code starts `wyatt hook claude-code` for each event. The hook reads its state, decides, writes a signed record and exits.
 
