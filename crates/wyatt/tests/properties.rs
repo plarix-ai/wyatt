@@ -132,10 +132,7 @@ fn redaction_takes_linear_time() {
     ]);
 }
 
-/// Open: the pattern for a cut-off key in `wyatt-core/src/dlp.rs` looks for the
-/// END line to the end of the text again after every match.
 #[test]
-#[ignore = "dlp.rs takes quadratic time on many cut-off private keys"]
 fn redaction_of_cut_off_keys_takes_linear_time() {
     redacts_in_linear_time(&["-----BEGIN PRIVATE KEY-----\nAAAAAAAAAAAAAAAAAAAA\n"]);
 }

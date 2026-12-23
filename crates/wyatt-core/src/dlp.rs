@@ -23,6 +23,64 @@ struct Detector {
     re: Regex,
     group: usize,
     luhn: bool,
+    key: Option<PrivateKey>,
+}
+
+/// The END line and the body of a key that lost it. One pattern for the whole
+/// key would search to the end of the text for every BEGIN line.
+#[derive(Debug, Clone)]
+struct PrivateKey {
+    end: Regex,
+    cut_off: Regex,
+}
+
+impl PrivateKey {
+    fn new() -> PrivateKey {
+        let re = |r| Regex::new(r).expect("private key regex");
+        PrivateKey {
+            end: re(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"),
+            cut_off: re(r"\A(?:\s|\\n|[A-Za-z-]+:[^\n]*\n)*[A-Za-z0-9+/=]{16,}[A-Za-z0-9+/=\s\\]*"),
+        }
+    }
+
+    /// The keys that start at the BEGIN lines `begin` finds, in one pass.
+    fn spans(&self, begin: &Regex, text: &str) -> Vec<(usize, usize)> {
+        let begins: Vec<_> = begin.find_iter(text).collect();
+        let mut ends = self.end.find_iter(text).peekable();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (i, b) in begins.iter().enumerate() {
+            if spans.last().is_some_and(|s| b.start() < s.1) {
+                continue;
+            }
+            while ends.next_if(|e| e.start() < b.end()).is_some() {}
+            if let Some(e) = ends.peek() {
+                spans.push((b.start(), e.end()));
+                continue;
+            }
+            // Cut off: the body stops before the next BEGIN line at the latest.
+            let next = begins.get(i + 1).map_or(text.len(), |n| n.start());
+            if let Some(m) = self.cut_off.find(&text[b.end()..next]) {
+                spans.push((b.start(), b.end() + m.end()));
+            }
+        }
+        spans
+    }
+}
+
+impl Detector {
+    /// The byte ranges to replace, in order and apart.
+    fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        if let Some(key) = &self.key {
+            return key.spans(&self.re, text);
+        }
+        self.re
+            .captures_iter(text)
+            .filter_map(|caps| caps.get(self.group))
+            .filter(|m| !(self.luhn && !luhn(m.as_str())))
+            .filter(|m| !(self.name == "secret_assignment" && is_code(m.as_str())))
+            .map(|m| (m.start(), m.end()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,12 +123,8 @@ pub fn is_high_confidence(name: &str) -> bool {
 pub type Findings = BTreeMap<String, usize>;
 
 const BUILTIN: &[(&str, &str, usize)] = &[
-    (
-        "private_key",
-        // The second branch is a key cut off before its END line.
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\s|\\n|[A-Za-z-]+:[^\n]*\n)*[A-Za-z0-9+/=]{16,}[A-Za-z0-9+/=\s\\]*)",
-        0,
-    ),
+    // Only the BEGIN line; `PrivateKey` finds where the key stops.
+    ("private_key", r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----", 0),
     ("aws_access_key", r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", 0),
     ("github_token", r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b", 0),
     ("gitlab_token", r"\bglpat-[A-Za-z0-9_-]{20,}\b", 0),
@@ -131,6 +185,7 @@ impl Dlp {
                     re: Regex::new(re).expect("built-in detector regex"),
                     group: *group,
                     luhn: *name == "card_number",
+                    key: (*name == "private_key").then(PrivateKey::new),
                 });
             }
         }
@@ -138,7 +193,7 @@ impl Dlp {
             let re = Regex::new(re)
                 .map_err(|e| PolicyError { at: format!("redact.patterns[{i}]"), msg: format!("bad regex: {e}") })?;
             let group = usize::from(re.captures_len() > 1);
-            detectors.push(Detector { name: name.clone(), re, group, luhn: false });
+            detectors.push(Detector { name: name.clone(), re, group, luhn: false, key: None });
         }
         Ok(Dlp { detectors, values: Vec::new() })
     }
@@ -173,26 +228,22 @@ impl Dlp {
             }
         }
         for d in &self.detectors {
+            let spans = d.spans(&text);
+            if spans.is_empty() {
+                continue;
+            }
             let mut out = String::new();
             let mut last = 0;
-            let mut hits = 0;
-            for caps in d.re.captures_iter(&text) {
-                let Some(m) = caps.get(d.group) else { continue };
-                if (d.luhn && !luhn(m.as_str())) || (d.name == "secret_assignment" && is_code(m.as_str())) {
-                    continue;
-                }
-                out.push_str(&text[last..m.start()]);
+            for (start, end) in &spans {
+                out.push_str(&text[last..*start]);
                 out.push_str("[REDACTED:");
                 out.push_str(&d.name);
                 out.push(']');
-                last = m.end();
-                hits += 1;
+                last = *end;
             }
-            if hits > 0 {
-                out.push_str(&text[last..]);
-                *found.entry(d.name.clone()).or_default() += hits;
-                text = Cow::Owned(out);
-            }
+            out.push_str(&text[last..]);
+            *found.entry(d.name.clone()).or_default() += spans.len();
+            text = Cow::Owned(out);
         }
         text
     }
@@ -361,6 +412,24 @@ mod tests {
             assert_eq!(red(input).0, input.replace(secret, "[REDACTED:connection_string]"));
         }
         assert_eq!(red("http://localhost:3000/a@b").0, "http://localhost:3000/a@b");
+    }
+
+    #[test]
+    fn each_private_key_ends_where_it_should() {
+        let whole = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----";
+        let cut = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n";
+        let (out, f) = red(&format!("{whole} a {whole} b\n{cut}{cut}"));
+        assert_eq!(
+            out,
+            "[REDACTED:private_key] a [REDACTED:private_key] b\n[REDACTED:private_key][REDACTED:private_key]"
+        );
+        assert_eq!(f["private_key"], 4);
+        // A BEGIN line with no key after it stays, and so does a stray END line.
+        let text = "-----END PRIVATE KEY----- then -----BEGIN PRIVATE KEY----- in prose";
+        assert_eq!(red(text).0, text);
+        // The first END line closes the key, whatever lies between.
+        let nested = format!("-----BEGIN PRIVATE KEY-----\n{whole} z");
+        assert_eq!(red(&nested).0, "[REDACTED:private_key] z");
     }
 
     #[test]
