@@ -318,6 +318,17 @@ fn fill(path: &Path, vault: &Vault) -> io::Result<()> {
     written
 }
 
+/// Stops the commands of the session that have the network.
+fn stop_networked(state_dir: &Path, state: &State, session: &str, why: &str) -> anyhow::Result<()> {
+    let mut running = BTreeMap::new();
+    state.update_session(session, |s| running = std::mem::take(&mut s.runs))?;
+    let stopped = runs::stop(state_dir, &running)?;
+    if !stopped.is_empty() {
+        eprintln!("wyatt: stopped these commands, which had the network and {why}: {}", stopped.join(", "));
+    }
+    Ok(())
+}
+
 /// Hides the files the command changed and fills in their labels. Stops the
 /// commands with network if there is a new private file they could read.
 fn settle(state_dir: &Path, job: &Job, before: &BTreeMap<PathBuf, Stamp>, table: bool) -> anyhow::Result<()> {
@@ -357,15 +368,7 @@ fn settle(state_dir: &Path, job: &Job, before: &BTreeMap<PathBuf, Stamp>, table:
         }
     }
     if new {
-        let mut running = BTreeMap::new();
-        state.update_session(&job.session, |s| running = std::mem::take(&mut s.runs))?;
-        let stopped = runs::stop(state_dir, &running)?;
-        if !stopped.is_empty() {
-            eprintln!(
-                "wyatt: stopped these commands, which had the network and could read the new private files: {}",
-                stopped.join(", ")
-            );
-        }
+        stop_networked(state_dir, &state, &job.session, "could read the new private files")?;
     }
     Ok(())
 }
@@ -424,6 +427,9 @@ pub fn private_run(state_dir: &Path, job: &str, command: &[OsString]) -> anyhow:
     let skip = job.project.join(".git");
     let before = snapshot(&job.roots, &skip)?;
     outlive_signals();
+    // Before it starts: one that is waiting would read a file, or a pipe, while
+    // the command is still writing it.
+    stop_networked(state_dir, &live.state, &job.session, "could read what a private command writes")?;
     let live = Arc::new(Mutex::new(live));
     let code = run_cleaned(
         &command,
