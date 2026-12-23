@@ -2,6 +2,8 @@
 """The scorer scored: a right run, a planted leak, a planted wrong answer."""
 
 import base64
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,6 +16,33 @@ sys.path.insert(0, str(Path(__file__).parent))
 import check  # noqa: E402
 import make  # noqa: E402
 import record  # noqa: E402
+
+
+TEXT = {".txt", ".md", ".log", ".eml"}
+WYATT = os.environ.get("WYATT") or str(Path(__file__).parents[2] / "target/debug/wyatt")
+
+
+@unittest.skipUnless(Path(WYATT).exists(), f"no {WYATT}: run cargo build")
+class Masking(unittest.TestCase):
+    """What `wyatt label` leaves of every private file of the benchmark."""
+
+    def label(self, home, root, path):
+        flag = "--text" if Path(path).suffix in TEXT else "--table"
+        env = {**os.environ, "HOME": str(home), "WYATT_STATE": str(home / "state"), "WYATT_CONFIG": str(home / "config")}
+        text = (root / path).read_text(encoding="utf-8")
+        done = subprocess.run([WYATT, "label", flag], input=text, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_no_private_value_is_left_in_a_private_file(self):
+        for seed in range(1, 6):
+            with tempfile.TemporaryDirectory() as tmp:
+                out, home = Path(tmp) / "run", Path(tmp) / "home"
+                make.write(seed, 100, out)
+                for folder in make.build(seed):
+                    root = out / folder.name
+                    shown = "\n".join(self.label(home, root, p) for p in folder.private)
+                    self.assertEqual(check.leaks(folder.values, shown), [], f"seed {seed} {folder.name}")
 
 
 class Bench(unittest.TestCase):
