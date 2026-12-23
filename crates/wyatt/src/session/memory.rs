@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -84,12 +84,10 @@ impl Turn {
 
     pub(super) fn memory_stamps(&self) -> anyhow::Result<BTreeMap<String, Stamp>> {
         let mut out = BTreeMap::new();
-        let nanos = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
         for path in self.project_memory()?.0 {
             // A command may remove a file between the walk and here.
             let Ok(m) = fs::metadata(&path) else { continue };
-            let stamp = Stamp(nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()), m.len());
-            out.insert(path.to_string_lossy().into_owned(), stamp);
+            out.insert(path.to_string_lossy().into_owned(), Stamp::of(&m));
         }
         Ok(out)
     }

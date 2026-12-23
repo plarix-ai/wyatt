@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use wyatt_core::dlp::{Dlp, Findings};
 
-use super::{Secrets, Turn, dlp};
+use super::{Private, Secrets, Turn, dlp};
 use crate::config::Config;
 use crate::guard::Run;
 use crate::state::SECRET;
@@ -106,9 +106,10 @@ impl Turn {
         run: &Run,
         config: &Config,
         secrets: &Secrets,
+        private: &Private,
     ) -> anyhow::Result<(String, Option<String>)> {
         let exe = std::env::current_exe()?;
-        let writable = self.writable(config)?;
+        let mut writable = self.writable(config)?;
         let mut hide = outermost(secrets.hide.clone());
         if let Some(results) = &self.ctx.own_output {
             hide = open_up(hide, results)?;
@@ -126,9 +127,21 @@ impl Turn {
             hide.retain(|p| !env_files.contains(p));
         }
 
+        let mut read_only = Vec::new();
+        if let Run::Private(named) = run {
+            net = false;
+            hide.retain(|p| !named.contains(p));
+            writable.retain(|w| *w == self.project || self.ctx.scratch.iter().any(|s| *w == paths::canonical(s)));
+            // Git would keep what it is given where nothing can hide it.
+            read_only.push(self.project.join(".git"));
+        }
+
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
-        let protect = existing(self.protected(&writable)?);
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None };
+        read_only.extend(self.protected(&writable)?);
+        let protect = existing(read_only);
+        let sealed = matches!(run, Run::Private(_));
+        let roots = sealed.then(|| writable.clone());
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, sealed };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
@@ -139,11 +152,22 @@ impl Turn {
             return Ok((shell_line(&args), networked));
         }
         args.push("--".into());
+        if let Run::Private(named) = run {
+            // The shell and the script are added outside, where the labels are
+            // turned into values: the line the agent keeps holds none.
+            let job = self.private_job(command, named, private, &secrets.hide, roots.unwrap_or_default())?;
+            let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "private".into()];
+            outer.extend(["--state".into(), self.state_dir.clone().into(), "--job".into(), job.into()]);
+            outer.push("--".into());
+            outer.append(&mut args);
+            return Ok((carry_directory(&shell_line(&outer), &self.state_dir.join("tmp")), networked));
+        }
         let inner = match run {
             Run::Secrets(inner) => inner,
             _ => command,
         };
-        args.extend(["bash".into(), "-c".into(), format!("trap 'pwd -P >&9' EXIT\n{inner}").into()]);
+        let hint = *run == Run::Sandbox && !private.files.is_empty();
+        args.extend(["bash".into(), "-c".into(), script(inner, hint).into()]);
         if matches!(run, Run::Secrets(_)) {
             let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "secrets".into()];
             outer.extend(["--state".into(), self.state_dir.clone().into()]);
@@ -156,6 +180,17 @@ impl Turn {
         }
         Ok((carry_directory(&shell_line(&args), &self.state_dir.join("tmp")), networked))
     }
+}
+
+/// The command with the trap that reports its directory and, with `hint`, says
+/// why a private file could not be read when it fails.
+pub(super) fn script(command: &str, hint: bool) -> String {
+    let hint = if hint {
+        "; [ $w = 0 ] || echo \"wyatt: private files are hidden from this command; name the one it needs\" >&2"
+    } else {
+        ""
+    };
+    format!("trap 'w=$?; pwd -P >&9{hint}' EXIT\n{command}")
 }
 
 /// Makes `keep` readable inside a hidden directory: hides what lies next to the

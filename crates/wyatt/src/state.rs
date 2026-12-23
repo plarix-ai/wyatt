@@ -5,11 +5,11 @@
 //! except by `wyatt trust`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -22,8 +22,10 @@ use crate::clock;
 pub const UNTRUSTED: &str = "untrusted";
 pub const SECRET: &str = "secret";
 /// A file whose values the model may not see. Never a label of a session.
-#[expect(dead_code, reason = "for the command that opens private files")]
 pub const PRIVATE: &str = "private";
+/// A private file that a command on a private table wrote: its output is hidden
+/// like the table's.
+pub const PRIVATE_TABLE: &str = "private_table";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Label {
@@ -42,6 +44,13 @@ pub fn add(labels: &mut Labels, name: &str, reason: &str) {
 /// Enough of a file's metadata to see that it changed: modified, changed, size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp(pub i64, pub i64, pub u64);
+
+impl Stamp {
+    pub fn of(m: &Metadata) -> Stamp {
+        let nanos = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
+        Stamp(nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()), m.len())
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -159,20 +168,17 @@ impl State {
         read(&self.dir.join("files.json"))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     fn vault_file(&self, project: &Path) -> PathBuf {
         let name = hex::encode(Sha256::digest(project.as_os_str().as_bytes()));
         self.dir.join("vault").join(format!("{}.json", &name[..32]))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     /// The labels of a project's private values. The directory is one no
     /// sandboxed command can read.
     pub fn vault(&self, project: &Path) -> io::Result<Vault> {
         read(&self.vault_file(project))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     pub fn update_vault(&self, project: &Path, change: impl FnOnce(&mut Vault)) -> io::Result<Vault> {
         self.update(&self.vault_file(project), change)
     }
