@@ -1,0 +1,27 @@
+# Built by cargo-fuzz on nightly, in CI. Not part of the main workspace.
+[package]
+name = "wyatt-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wyatt-core = { path = "../crates/wyatt-core" }
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "redactor"
+path = "fuzz_targets/redactor.rs"
+test = false
+doc = false
+
+[workspace]

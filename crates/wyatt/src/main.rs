@@ -1,12 +1,16 @@
+mod agents;
 mod audit;
-mod client;
+mod broker;
 mod clock;
 mod cmd;
-mod drivers;
+mod config;
+mod guard;
 mod paths;
-mod peer;
-mod proto;
-mod server;
+mod sandbox;
+mod secrets;
+mod session;
+mod spec;
+mod state;
 mod term;
 
 use std::path::PathBuf;
@@ -14,17 +18,14 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Runtime policy enforcement for AI agents.
+/// Lets a coding agent run on auto-approve without leaking your secrets.
 ///
-/// Wyatt sits between an agent and its tools. It decides every call from a
-/// policy file, runs the allowed ones itself (sandboxed), and keeps a signed
-/// audit log of what was asked, what was decided and what happened.
+/// Wyatt hooks into Claude Code. Secret files cannot be read, shell commands
+/// run in a kernel sandbox, and a session that has touched a secret cannot
+/// send anything out. Every decision goes into a signed log.
 #[derive(Parser)]
 #[command(name = "wyatt", version, max_term_width = 100)]
 struct Cli {
-    /// Control socket of the daemon [env: WYATT_CONTROL]
-    #[arg(long, global = true, value_name = "PATH")]
-    control: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -33,7 +34,7 @@ struct Cli {
 enum Cmd {
     /// Validate and lint a policy file.
     Check {
-        /// Policy file [default: $WYATT_POLICY or ./wyatt.yaml]
+        /// Policy file [default: $WYATT_POLICY or policy.yaml in the config directory]
         policy: Option<PathBuf>,
         /// Fail on warnings too.
         #[arg(long)]
@@ -53,76 +54,76 @@ enum Cmd {
         #[arg(long)]
         only: Option<String>,
     },
-    /// Decide one call and show which rules matched and why. Exits 2 if denied.
+    /// Match one call against the policy and show why. Exits 2 if denied.
     Eval {
         tool: String,
-        /// Arguments as JSON, or @file.
+        /// The tool input as JSON, or @file.
         #[arg(default_value = "{}")]
         args: String,
-        #[arg(short, long)]
-        agent: String,
         #[arg(short, long)]
         policy: Option<PathBuf>,
         /// Labels the session already has.
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
-        /// Calls the session already made.
-        #[arg(long, default_value_t = 0)]
-        calls: u64,
         /// Decide as if at this time (RFC 3339, UTC).
         #[arg(long)]
         now: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Measure decision speed of the engine on one call.
+    /// Measure how long the policy takes on one call.
     Bench {
         tool: String,
         #[arg(default_value = "{}")]
         args: String,
         #[arg(short, long)]
-        agent: String,
-        #[arg(short, long)]
         policy: Option<PathBuf>,
         #[arg(short, default_value_t = 200_000)]
         n: usize,
     },
-    /// Make a random agent token and the hash to put in the policy.
-    Token,
-    /// Put policy in front of a stdio MCP server.
+    /// Run a command that cannot read your secrets.
     ///
-    /// Use as the server command in an MCP host:
-    /// wyatt mcp --server github -- npx -y @modelcontextprotocol/server-github
-    Mcp {
-        /// Server name; policy tools are named mcp__<server>__<tool>.
+    /// The kernel enforces every limit, for the command and all its children.
+    /// Exits 125 without running it if any limit cannot be set up.
+    Exec {
+        /// File or directory the command must not read. Skipped if missing.
+        #[arg(long, value_name = "PATH")]
+        hide: Vec<PathBuf>,
+        /// Do not hide the secrets `wyatt scan` finds here and in the home directory.
         #[arg(long)]
-        server: String,
-        /// Agent name in the policy.
-        #[arg(long, default_value = "mcp")]
-        agent: String,
-        /// Agent socket [env: WYATT_SOCKET]
+        expose_secrets: bool,
+        /// Secret to leave readable, such as the agent's own login.
+        #[arg(long, value_name = "PATH", conflicts_with = "expose_secrets")]
+        show: Vec<PathBuf>,
+        /// Path that stays read-only even inside a --write directory.
+        #[arg(long, value_name = "PATH")]
+        protect: Vec<PathBuf>,
+        /// Directory the command may write to. Everything else is read-only.
+        #[arg(long, value_name = "PATH")]
+        write: Vec<PathBuf>,
+        /// Cut the network. Only loopback inside the sandbox is left.
         #[arg(long)]
-        socket: Option<PathBuf>,
-        /// State directory for pins and the audit log [env: WYATT_STATE]
+        no_net: bool,
+        /// Pass this variable on even though its name looks like a secret.
+        #[arg(long, value_name = "NAME")]
+        keep_env: Vec<String>,
+        /// State directory [env: WYATT_STATE]
         #[arg(long)]
         state: Option<PathBuf>,
-        /// Session name shared with other clients.
+        /// Take the lists from a spec the hook wrote, instead of the flags.
+        #[arg(long, conflicts_with_all = ["hide", "expose_secrets", "show", "protect", "write", "no_net", "keep_env"])]
+        spec: Option<String>,
+        /// The command is one string, a simple `git` or `gh` command that may
+        /// use its credential. Checked again inside the sandbox.
         #[arg(long)]
-        session: Option<String>,
-        /// Keep tools whose definitions look poisoned.
-        #[arg(long)]
-        allow_flagged: bool,
-        /// Accept changed tool definitions and pin them again.
-        #[arg(long)]
-        repin: bool,
-        /// Only list the server's tools and report what looks wrong.
-        #[arg(long)]
-        scan: bool,
-        #[arg(long, requires = "scan")]
-        json: bool,
-        /// The server command and its arguments.
+        brokered: bool,
+        /// Throw away everything the command writes. DIR is an empty private
+        /// directory to keep the changes in; delete it afterwards.
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
+        /// The command and its arguments.
         #[arg(last = true, required = true)]
-        command: Vec<String>,
+        command: Vec<std::ffi::OsString>,
     },
     /// Hook into an agent runtime that has a hook system.
     Hook {
@@ -137,81 +138,81 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
-    /// Run the daemon.
-    Serve {
-        /// Policy file [env: WYATT_POLICY, default: ./wyatt.yaml]
-        #[arg(short, long)]
-        policy: Option<PathBuf>,
-        /// Agent socket [env: WYATT_SOCKET]
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        /// Control socket, owner only [env: WYATT_CONTROL]
-        #[arg(long)]
-        control: Option<PathBuf>,
-        /// Directory for the audit log and its key [env: WYATT_STATE]
-        #[arg(long)]
-        state: Option<PathBuf>,
-        /// Permissions of the agent socket, in octal. Peers are still checked
-        /// against the policy's identity bindings.
-        #[arg(long, default_value = "660", value_parser = octal)]
-        socket_mode: u32,
-        /// Let members of this group use the control socket. Approvals are
-        /// made in the name of the user who connects, so approvers named in
-        /// the policy need this. Never use a group agents belong to.
-        #[arg(long)]
-        control_group: Option<String>,
+    /// Install Wyatt into an agent. Safe to run again.
+    Init {
+        #[command(subcommand)]
+        agent: AgentCmd,
     },
-    /// Show what the running daemon is doing.
-    Status {
+    /// Take Wyatt out of an agent and restore its settings.
+    Uninstall {
+        #[command(subcommand)]
+        agent: AgentCmd,
+    },
+    /// Report what your agent could leak today. Reads only, sends nothing.
+    Scan {
+        /// Project to look at.
+        #[arg(default_value = ".")]
+        project: PathBuf,
         #[arg(long)]
         json: bool,
     },
-    /// List sessions with their labels and call counts.
-    Sessions {
+    /// List sessions and files that carry a label, and why.
+    Labels {
         #[arg(long)]
         json: bool,
     },
-    /// List calls waiting for a human.
-    Approvals {
-        #[arg(long)]
-        json: bool,
+    /// Remove the labels from a file or a session after you checked it.
+    Trust {
+        /// A path, or a session id from `wyatt labels`.
+        target: String,
     },
-    /// Let a waiting call run.
-    Approve { id: u64 },
-    /// Refuse a waiting call.
-    Deny {
-        id: u64,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Kill switch: deny every call and kill running tools until unfrozen.
-    Freeze {
-        #[arg(long)]
-        reason: Option<String>,
-    },
-    /// Lift the kill switch.
-    Unfreeze,
-    /// Load the policy file again. A file with errors is refused and the
-    /// current policy stays.
-    Reload,
 }
 
 #[derive(Subcommand)]
 enum HookCmd {
-    /// PreToolUse and PostToolUse hook for Claude Code.
-    ClaudeCode {
-        /// Agent name in the policy.
-        #[arg(long, default_value = "claude-code")]
-        agent: String,
-        /// Agent socket [env: WYATT_SOCKET]
+    /// Answer one Claude Code hook event from standard input.
+    ClaudeCode,
+    /// Answer one Codex hook event from standard input.
+    Codex,
+    /// Answer one event of any agent, in Wyatt's own JSON (docs/ADAPTERS.md).
+    Json,
+    /// Run a wyatt-secrets command: throw its writes away and redact the env
+    /// values from its output.
+    Secrets {
         #[arg(long)]
-        socket: Option<PathBuf>,
-        /// When the policy allows a call, skip Claude Code's own prompt.
+        state: PathBuf,
         #[arg(long)]
-        auto_allow: bool,
-        /// Print the settings.json block that installs this hook, then exit.
+        env_file: Vec<PathBuf>,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Claude Code.
+    Claude {
+        /// Settings file to change [default: $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json]
         #[arg(long)]
-        print_settings: bool,
+        settings: Option<PathBuf>,
+        /// Use the managed settings file, which no project can override. Needs root.
+        #[arg(long)]
+        managed: bool,
+        /// Print the change and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Codex CLI.
+    Codex {
+        /// Hooks file to change [default: $CODEX_HOME/hooks.json or ~/.codex/hooks.json]
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Use /etc/codex/hooks.json, which needs no trust step. Needs root.
+        #[arg(long)]
+        managed: bool,
+        /// Print the change and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -235,7 +236,7 @@ enum AuditCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print one record and every record that refers to it.
+    /// Print one record in full.
     Show { seq: u64 },
 }
 
@@ -252,13 +253,8 @@ fn done(ok: bool, fail: u8) -> anyhow::Result<ExitCode> {
     Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(fail) })
 }
 
-fn octal(s: &str) -> Result<u32, String> {
-    u32::from_str_radix(s.trim_start_matches("0o"), 8).map_err(|_| format!("`{s}` is not an octal mode like 660"))
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let control = cli.control.unwrap_or_else(paths::control_socket);
     let ok = |r: anyhow::Result<()>| r.map(|()| ExitCode::SUCCESS);
     let res = match cli.cmd {
         Cmd::Check { policy, strict, json } => {
@@ -267,51 +263,72 @@ fn main() -> ExitCode {
         Cmd::Test { files, policy, only } => {
             cmd::policy::test(policy.as_deref(), &files, only.as_deref()).and_then(|ok| done(ok, 1))
         }
-        Cmd::Eval { tool, args, agent, policy, labels, calls, now, json } => json_arg(&args)
+        Cmd::Eval { tool, args, policy, labels, now, json } => json_arg(&args)
             .and_then(|args| {
                 cmd::policy::eval(cmd::policy::EvalArgs {
                     policy: &policy.unwrap_or_else(paths::policy),
-                    agent: &agent,
                     tool: &tool,
                     args,
                     labels,
-                    calls,
                     now,
                     json,
                 })
             })
             .and_then(|ok| done(ok, 2)),
-        Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
-            .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
-        Cmd::Token => ok(cmd::policy::token()),
-        Cmd::Mcp { server, agent, socket, state, session, allow_flagged, repin, scan, json, command } => {
-            if scan {
-                cmd::mcp::scan(&server, &command, json).and_then(|ok| done(ok, 1))
-            } else {
-                cmd::mcp::gateway(cmd::mcp::Opts {
-                    server,
-                    command,
-                    agent,
-                    socket: socket.unwrap_or_else(paths::agent_socket),
-                    state: state.unwrap_or_else(paths::state_dir),
-                    session,
-                    allow_flagged,
-                    repin,
-                })
-                .map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1)))
-            }
+        Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
+            .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
+        Cmd::Exec {
+            mut hide,
+            expose_secrets,
+            show,
+            protect,
+            write,
+            no_net,
+            keep_env,
+            state,
+            spec,
+            brokered,
+            scratch,
+            command,
+        } => {
+            let state = state.unwrap_or_else(paths::state_dir);
+            let loaded = match spec {
+                Some(id) => spec::take(&state, &id),
+                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
+                    .map(|()| (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
+            };
+            Ok(ExitCode::from(match loaded {
+                Ok((mut spec, keep_env)) => {
+                    spec.scratch = scratch;
+                    cmd::exec::run(spec, &state, &keep_env, &command, brokered)
+                }
+                Err(e) => {
+                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e}");
+                    125
+                }
+            }))
         }
-        Cmd::Hook { cmd: HookCmd::ClaudeCode { agent, socket, auto_allow, print_settings } } => {
-            if print_settings {
-                println!("{}", cmd::hook::settings());
-                Ok(ExitCode::SUCCESS)
-            } else {
-                let socket = socket.unwrap_or_else(paths::agent_socket);
-                let token = std::env::var("WYATT_TOKEN").ok().filter(|t| !t.is_empty());
-                let o = cmd::hook::Opts { socket: &socket, agent: &agent, token, auto_allow };
-                Ok(ExitCode::from(cmd::hook::claude_code(&o)))
-            }
+        Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
+        Cmd::Hook { cmd: HookCmd::Codex } => Ok(ExitCode::from(cmd::adapter::codex_hook())),
+        Cmd::Hook { cmd: HookCmd::Json } => Ok(ExitCode::from(cmd::adapter::json_hook())),
+        Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
+            session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
         }
+        Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
+            ok(cmd::init::install(settings, managed, dry_run))
+        }
+        Cmd::Uninstall { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
+            ok(cmd::init::remove(settings, managed, dry_run))
+        }
+        Cmd::Init { agent: AgentCmd::Codex { settings, managed, dry_run } } => {
+            ok(cmd::codex::install(settings, managed, dry_run))
+        }
+        Cmd::Uninstall { agent: AgentCmd::Codex { settings, managed, dry_run } } => {
+            ok(cmd::codex::remove(settings, managed, dry_run))
+        }
+        Cmd::Scan { project, json } => cmd::scan::run(&project, json).and_then(|clean| done(clean, 1)),
+        Cmd::Labels { json } => ok(cmd::labels::list(json)),
+        Cmd::Trust { target } => ok(cmd::labels::trust(&target)),
         Cmd::Audit { state, cmd } => {
             let state = state.unwrap_or_else(paths::state_dir);
             match cmd {
@@ -322,23 +339,6 @@ fn main() -> ExitCode {
                 AuditCmd::Show { seq } => ok(cmd::audit::show(&state, seq)),
             }
         }
-        Cmd::Serve { policy, socket, control, state, socket_mode, control_group } => server::serve(server::Config {
-            policy: policy.unwrap_or_else(paths::policy),
-            socket: socket.unwrap_or_else(paths::agent_socket),
-            control: control.unwrap_or_else(paths::control_socket),
-            state_dir: state.unwrap_or_else(paths::state_dir),
-            socket_mode,
-            control_group,
-        })
-        .map(|()| ExitCode::SUCCESS),
-        Cmd::Status { json } => ok(cmd::ops::status(&control, json)),
-        Cmd::Sessions { json } => ok(cmd::ops::sessions(&control, json)),
-        Cmd::Approvals { json } => ok(cmd::ops::approvals(&control, json)),
-        Cmd::Approve { id } => ok(cmd::ops::answer(&control, id, true, None)),
-        Cmd::Deny { id, reason } => ok(cmd::ops::answer(&control, id, false, reason)),
-        Cmd::Freeze { reason } => ok(cmd::ops::freeze(&control, reason)),
-        Cmd::Unfreeze => ok(cmd::ops::unfreeze(&control)),
-        Cmd::Reload => ok(cmd::ops::reload(&control)),
     };
     match res {
         Ok(code) => code,

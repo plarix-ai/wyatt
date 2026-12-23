@@ -2,8 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, v1]
+    branches: [main, v1-next]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,48 +21,78 @@ jobs:
   rust:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked
+      - run: cargo build --locked
+      - name: The release is static, so the Linux code must compile against musl too
+        run: rustup target add x86_64-unknown-linux-musl && cargo check --locked --target x86_64-unknown-linux-musl
+      - name: Without the AppArmor profile, wyatt exec fails closed and names the fix
+        run: |
+          test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+          install -D -m 755 target/debug/wyatt ~/.local/bin/wyatt
+          code=0
+          ~/.local/bin/wyatt exec --state "$RUNNER_TEMP/state" -- touch "$RUNNER_TEMP/ran" 2>"$RUNNER_TEMP/err" || code=$?
+          cat "$RUNNER_TEMP/err"
+          test "$code" = 125
+          test ! -e "$RUNNER_TEMP/ran"
+          grep -q 'apparmor_parser -r /etc/apparmor.d/wyatt' "$RUNNER_TEMP/err"
+      - name: Run the printed command, then use both install locations
+        run: |
+          install -D -m 644 packaging/apparmor/wyatt ~/.local/share/wyatt/wyatt.apparmor
+          bash -c "$(sed -n 's/^  sudo /sudo /p' "$RUNNER_TEMP/err")"
+          sudo install -m 755 target/debug/wyatt /usr/local/bin/wyatt
+          for w in ~/.local/bin/wyatt /usr/local/bin/wyatt; do
+            "$w" exec --state "$RUNNER_TEMP/state" --write "$RUNNER_TEMP" -- bash -c 'touch "$0" && ! unshare -Ur true' "$RUNNER_TEMP/ran"
+            rm "$RUNNER_TEMP/ran"
+          done
+      - name: The same profile for the binary the tests run
+        run: |
+          sed -e "s|^profile wyatt .* flags|profile wyatt-test $PWD/target/debug/wyatt flags|" \
+              -e 's|<local/wyatt>|<local/wyatt-test>|' packaging/apparmor/wyatt | sudo apparmor_parser -r
       - run: cargo test --locked
+      - run: shellcheck install.sh packaging/*.sh
+      - run: packaging/test-install.sh
+
+  macos:
+    # Not released yet, and its runners are scarce: start it by hand.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy --all-targets --locked
+      - run: cargo test --locked --no-fail-fast
+      - run: packaging/test-install.sh
 
   msrv:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo check --all-targets --locked
 
-  integration:
+  audit:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v7
+      - uses: taiki-e/install-action@v2
         with:
-          python-version: ${{ matrix.python }}
-      - run: cargo build --locked
-      - name: Landlock ABI on this runner
-        run: cat /sys/kernel/security/lsm; uname -r
-      - run: pip install "./python[langchain,openai-agents]" pytest
-      - name: Python client and adapters against a live daemon
-        working-directory: python
-        run: python -m pytest -q
-      - name: Example policies
-        run: |
-          for d in examples/devops examples/claude-code; do
-            target/debug/wyatt check --strict "$d/wyatt.yaml"
-            target/debug/wyatt test "$d/tests.yaml"
-          done
-      - name: Attack suite
-        run: python examples/attacks/run.py
+          tool: cargo-audit
+      - run: cargo audit --deny warnings
+
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources

@@ -1,0 +1,21 @@
+name: Bug
+description: Wyatt blocked normal work, or did something else wrong
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: Include the command or tool call and the message. Remove real secrets first.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Versions
+      description: "`wyatt --version`, `claude --version`, `uname -r` and your distribution"
+    validations:
+      required: true

@@ -1,5 +1,9 @@
+pub mod adapter;
 pub mod audit;
+pub mod codex;
+pub mod exec;
 pub mod hook;
-pub mod mcp;
-pub mod ops;
+pub mod init;
+pub mod labels;
 pub mod policy;
+pub mod scan;
