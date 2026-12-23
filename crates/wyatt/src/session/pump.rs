@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 64 * 1024;
 /// What is held back of such a line: no value is longer.
 const KEEP: usize = 8 * 1024;
-/// After the command ends, this long without output means the rest comes from
-/// processes it left behind.
+/// After the command ended and all it left in the pipes is read, this long
+/// without output, or this long in total, means the rest is from the background.
 const QUIET: Duration = Duration::from_millis(50);
 const DRAIN: Duration = Duration::from_millis(500);
 
-/// What one line becomes; `None` leaves its bytes as they are.
+/// What whole lines become; `None` leaves their bytes as they are.
 pub type Cleaner<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 struct Stream {
@@ -27,12 +27,15 @@ struct Stream {
     to_stderr: bool,
     /// The part of a line that has not ended yet.
     pending: Vec<u8>,
+    /// Bytes that were in the pipe when the command ended and are still to read.
+    owed: usize,
 }
 
 impl Stream {
     /// Reads what is there. False once nothing more can come or be written.
     fn step(&mut self, clean: &Cleaner) -> bool {
-        let mut chunk = [0; 16 * 1024];
+        // All a full pipe holds, so that `clean` runs as rarely as it can.
+        let mut chunk = vec![0; 64 * 1024];
         let n = match self.from.read(&mut chunk) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return true,
@@ -42,13 +45,12 @@ impl Stream {
             self.flush(clean);
             return false;
         }
+        self.owed = self.owed.saturating_sub(n);
         self.pending.extend_from_slice(&chunk[..n]);
         let mut out = Vec::new();
         // A `\r` ends a line too: progress bars write nothing else.
         if let Some(end) = self.pending.iter().rposition(|b| matches!(b, b'\n' | b'\r')) {
-            for line in self.pending[..=end].split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
-                out.extend(cleaned(clean, line));
-            }
+            out = cleaned(clean, &self.pending[..=end]);
             self.pending.drain(..=end);
         }
         if self.pending.len() > LIMIT {
@@ -96,6 +98,14 @@ impl Stream {
 
 fn cleaned(clean: &Cleaner, bytes: &[u8]) -> Vec<u8> {
     clean(&String::from_utf8_lossy(bytes)).map_or_else(|| bytes.to_vec(), String::into_bytes)
+}
+
+/// How much waits in a pipe.
+fn buffered(pipe: &PipeReader) -> usize {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int.
+    let ok = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut n) } == 0;
+    if ok { usize::try_from(n).unwrap_or(0) } else { 0 }
 }
 
 /// Waits for output and passes it on. False if none came in time. A stream that
@@ -152,7 +162,7 @@ fn same_output() -> bool {
 /// Starts the command with its output in pipes. With one reader for both they
 /// share a pipe, so their order stays.
 fn start(command: &mut Command) -> io::Result<(std::process::Child, Vec<Stream>)> {
-    let stream = |from, to_stderr| Stream { from, to_stderr, pending: Vec::new() };
+    let stream = |from, to_stderr| Stream { from, to_stderr, pending: Vec::new(), owed: 0 };
     let (out, out_end) = io::pipe()?;
     let mut streams = vec![stream(out, false)];
     if same_output() {
@@ -222,6 +232,11 @@ pub fn run(mut command: Command, clean: &Cleaner, at_end: &dyn Fn()) -> io::Resu
             break status;
         }
     };
+    // All the command wrote is read, however long cleaning it takes.
+    streams.iter_mut().for_each(|s| s.owed = buffered(&s.from));
+    while streams.iter().any(|s| s.owed > 0) {
+        turn(&mut streams, clean, QUIET);
+    }
     let ended = Instant::now();
     while !streams.is_empty() && ended.elapsed() < DRAIN && turn(&mut streams, clean, QUIET) {}
     at_end();
