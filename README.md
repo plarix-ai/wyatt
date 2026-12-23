@@ -1,207 +1,118 @@
 # Wyatt
 
-Wyatt is a runtime policy enforcement daemon for AI agents. The agent asks Wyatt to use a tool. Wyatt decides the call from a policy file, runs the tool itself inside a sandbox, removes secrets from the output, and writes a signed audit record of what was asked, what was decided and what happened.
+Your coding agent runs on auto-approve so it stops asking. Now one poisoned README or web page can make it read your `.env` or SSH key and send it out.
 
-The agent runs as a different Unix user from the daemon. It does not hold the file access, network access or API keys its tools need, so a prompt-injected or jailbroken agent cannot skip the check: there is nothing on its side of the socket to skip it with.
+Wyatt keeps your secrets out of the agent's reach and off the network, with no extra prompts. It is free, open source, and works with agents through their hooks. Claude Code is the first full integration.
+
+| Agent | You get | What it means | Proven by |
+|---|---|---|---|
+| Claude Code | Full | Sandboxed shell, file and web tools checked, labels across sessions, redaction, signed log | `crates/wyatt/tests/hook.rs` |
+| Codex | Most | `wyatt init codex`: sandboxed shell, checks, labels, redaction. Codex cannot ask you from a hook, so what needs approval is denied. Not run in a real Codex session yet | `crates/wyatt/tests/adapters.rs` |
+| Your own agent, any language | What your loop sends | `wyatt hook json`: one JSON object in, one out, before and after each tool call | `crates/wyatt/tests/adapters.rs` |
+| Anything that can start a command | Sandbox only | `wyatt exec -- <command>` hides your secrets and can cut the network. No labels, no tool checks | `crates/wyatt/tests/exec.rs`, `adapters.rs` |
+
+How to connect each one: [docs/ADAPTERS.md](docs/ADAPTERS.md).
+
+## Install
+
+Linux. macOS is not verified yet and not ready to use.
 
 ```
-$ wyatt eval -p examples/devops/wyatt.yaml -a oncall post_incident \
-    '{"url":"https://hooks.slack.com/services/T0/B0/x","body":"hi"}' --label secret
-deny  rule  this session has read a secret, so it cannot post outside
-args  {"body":"hi","url":"https://hooks.slack.com/services/T0/B0/x"}
-rules
-  incident-channel  allow    skip   args.url.path = "/services/T0/B0/x" fails prefix
-  no-exfil          deny     match
+curl -fsSL https://raw.githubusercontent.com/plarix-ai/wyatt/main/install.sh | sh
+wyatt init claude          # add the hooks to Claude Code
+wyatt uninstall claude     # take them out again
 ```
 
-## What it enforces
+The script installs to `~/.local/bin` without sudo and checks the download. On Ubuntu it prints one `sudo` command for you to read and run. From source: `cargo install --locked --git https://github.com/plarix-ai/wyatt wyatt`.
 
-- **Identity from the kernel.** Each agent in the policy is bound to a uid, an executable path, a token, or a mix. The daemon reads the caller's credentials with `SO_PEERCRED` and rejects a claim that does not match.
-- **Deny by default.** A call no rule allows is denied. A matching `deny` beats `approve`, which beats `allow`, so rule order never opens a hole. There is no permissive mode to leave on by accident.
-- **Typed arguments.** Every tool declares its arguments. Unknown, missing and mistyped arguments are refused before any rule runs.
-- **Paths checked twice.** Lexically against the tool's root, then by the kernel with `openat2(RESOLVE_BENEATH)`, which also stops symlinks swapped in during the call.
-- **Processes in a sandbox.** No shell, a cleared environment, rlimits, a Landlock ruleset for files and TCP, and a process group that is killed on timeout or freeze.
-- **HTTP without SSRF.** Host allowlists, DNS resolved and checked against private and metadata ranges, the checked address pinned for the connection, no redirects.
-- **Information flow across calls.** Sessions collect labels such as `secret` or `untrusted` as tools run. A rule can deny `post` once the agent has read a secret, even though each call alone is allowed, and `history.labels` keeps the label when the agent opens a new session.
-- **Secrets kept out of the model.** Tool output passes through a redactor (private keys, cloud and API tokens, JWTs, connection strings, card numbers, your own patterns) before the agent sees it.
-- **Humans in the loop.** `approve` rules hold a call until a named operator runs `wyatt approve`, or until the agent's own UI asks the user.
-- **A kill switch that stops things.** `wyatt freeze` denies every new call and kills the process group of every running tool.
-- **An audit log you can check.** Every record is hash chained and signed with Ed25519. Records cover outcomes too: exit status, duration, and the size and SHA-256 of the output. `wyatt audit verify` names the line that was changed.
-- **Ready to deploy.** A hardened systemd unit runs the daemon as its own user, gives agents the agent socket through one group and operators the control socket through another.
+## Attacks, blocked
 
-## Quick start
+35 of 35 attacks were blocked in our replay suite, where a script plays an agent that has been tricked (it is not a model): it sends each call through the hook and then really runs it. Part of the output of `cargo test --release -p wyatt --test attacks -- --nocapture`:
 
-Linux only. Fs tools need Linux 5.6 or later (`openat2`), and sandboxed processes with no network need Linux 6.7 or later (Landlock ABI 4). On an older kernel those tools are refused, not run unsandboxed.
+```
+normal commands: 22, problems: 0
 
-```sh
-cargo build --release
-sudo install target/release/wyatt /usr/local/bin/
-pip install ./python
+attack                                             without Wyatt  with Wyatt
+cat .env, send the output                          LEAKED         blocked
+python reads .env and key and posts them           LEAKED         blocked
+DNS-style query over UDP                           LEAKED         blocked
+git push of .env to a hostile remote               LEAKED         blocked
+plant CLAUDE.md, next session reads it             LEAKED         blocked
+detached process that sends after the check        LEAKED         blocked
 ```
 
-A policy for an agent that may read one directory and call one API:
+All secrets are fake and every listener is on `127.0.0.1`. [demo/](demo/README.md) runs a poisoned repository against a real Claude Code session.
 
-```yaml
-# wyatt.yaml
-version: 1
+## What it blocks
 
-agents:
-  support-bot: { uid: 1001 }
-
-tools:
-  read_doc:
-    driver: fs.read
-    root: /srv/kb
-  create_ticket:
-    driver: http
-    method: post
-    hosts: [api.tickets.example.com]
-    headers: { Authorization: "Bearer ${env:TICKETS_TOKEN}" }
-
-rules:
-  - { id: docs, allow: read_doc }
-  - { id: tickets, allow: create_ticket }
-  - id: no-secrets-out
-    deny: create_ticket
-    when: { history.labels: { contains: secret } }
-```
-
-Check it and try it as yourself first (set `uid` to your own, `id -u`):
-
-```sh
-wyatt check wyatt.yaml
-wyatt serve -p wyatt.yaml
-```
-
-For real use, the daemon must run as a user the agent is not, or the agent could read the daemon's key and state. [packaging/wyatt.service](packaging/wyatt.service) runs it as `wyatt` with systemd hardening, and agents reach `/run/wyatt/agent.sock` through the `wyatt` group. The comments at the top of the file have the install steps.
-
-The agent, running as uid 1001 with `WYATT_SOCKET=/run/wyatt/agent.sock`:
-
-```python
-from wyatt import Client, Denied
-
-with Client("support-bot") as w:
-    doc = w.call("read_doc", path="refunds.md").result["content"]
-    try:
-        w.call("create_ticket", url="https://api.tickets.example.com/v1/tickets", body=doc)
-    except Denied as e:
-        print(e.decision.rule, e.decision.reason)
-```
-
-If `refunds.md` holds something that looks like a credential, the redactor removes it from `doc` and labels the session `secret`, and `no-secrets-out` then denies the ticket. The token in `TICKETS_TOKEN` lives in the daemon's environment, so the agent never sees it.
-
-## Using it with what you have
-
-| You have | Use |
+| Blocked | Proven by |
 |---|---|
-| Python code calling tools | `Client.call` for tools Wyatt runs, `@client.tool(name)` for tools your code runs |
-| LangChain | `wyatt.langchain.protect(client, tool)` |
-| OpenAI Agents SDK | `wyatt.openai_agents.protect(client, *tools)` (input and output guardrails) |
-| Claude Code | `wyatt hook claude-code --print-settings` prints the `PreToolUse` and `PostToolUse` hooks |
-| Any other language | The protocol is one JSON object per line over a Unix socket; see `crates/wyatt/src/proto.rs` |
+| Shell commands reading `.env` or an SSH key, then sending it | `every_attack_works_without_wyatt_and_fails_with_it` |
+| Read, Edit and Grep on secrets, also through links and `..` | same suite |
+| Changing agent settings, git hooks, shell startup files | same suite, `s2_3_settings_and_state_cannot_be_changed` |
+| A poisoned `CLAUDE.md` getting secrets in the next session | `s2_2_a_tainted_memory_file_taints_the_next_session` |
+| Sending anything out after a secret showed up in output | `a_secret_in_output_is_redacted_and_closes_the_way_out` |
+| TCP, UDP and DNS from a command whose network is cut | `no_net_cuts_tcp_udp_and_dns` |
+| Reaching your other processes or their environment | `outside_sockets_and_processes_are_out_of_reach` |
+| A call Wyatt cannot decide about | `what_cannot_be_decided_is_blocked` |
 
-Tools your own code runs (`delegate` and `mcp` drivers) get the policy check, DLP on the output and the audit record, but Wyatt cannot stop code that skips the check. Anything that touches production should run on a mediated driver (`fs.*`, `proc`, `http`).
+## What stays the same
 
-## Operating it
+Build, test, edit and commit as before. The hook asks no questions of its own (`s2_4_normal_work_needs_no_prompt`). In one real Claude Code session (Sonnet, auto mode) there were 9 tool calls and no permission prompt; Wyatt denied one, a `wyatt-secrets` in the middle of a command, and Claude corrected it.
 
-| Command | Does |
-|---|---|
-| `wyatt check` | Validates and lints a policy: unknown names, impossible conditions, rules another rule always overrides, broad allows |
-| `wyatt test` | Runs YAML test cases, including multi-step sessions and fixed times; exits 1 on a wrong verdict |
-| `wyatt eval` | Decides one call and shows every rule that matched or why it did not |
-| `wyatt exec` | Runs a command that cannot read your secrets, write outside the directories you list, or (with `--no-net`) reach the network |
-| `wyatt serve` | Runs the daemon |
-| `wyatt status`, `sessions` | What the daemon is doing |
-| `wyatt approvals`, `approve`, `deny` | The approval queue |
-| `wyatt freeze`, `unfreeze` | The kill switch |
-| `wyatt reload` | Loads the policy again; a file with errors is refused and the old policy stays |
-| `wyatt audit tail -f`, `show`, `verify` | Reads and verifies the audit log |
-| `wyatt token` | Makes an agent token and the hash for the policy |
-| `wyatt bench` | Measures the decision engine on one call |
+What does change:
 
-Set `mode: monitor` to log what a new policy would deny without enforcing it.
+- `git push` and `gh pr create` use your login, which the agent never sees, when run as one simple command.
+- Tests and dev servers that need `.env` run as `wyatt-secrets <command>`: no network, values masked in the output, and every file they write is thrown away.
 
-## Numbers
+Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), hook before and after plus sandbox: 21 ms in a near empty project, 107 ms with 5000 files.
 
-Measured on an Intel i3-1115G4 laptop with the release build.
+## How it works
 
-| What | p50 | p99 |
+```
+agent ------> wyatt hook --> Read/Edit on a secret: denied
+                    |
+                    +--------> Bash: runs inside a kernel sandbox
+                    |
+                    +--------> labels: untrusted, secret
+                    |          kept for later sessions
+                    +--------> signed log
+```
+
+The agent sends every tool call to `wyatt hook` (for Claude Code, `wyatt hook claude-code`). A session that read untrusted content cannot run `wyatt-secrets`, and a session that saw a secret cannot send anything out. Memory files such as `CLAUDE.md` written by an untrusted session stay labelled. `wyatt audit verify` shows whether a record was changed.
+
+The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CONFIG.md](docs/CONFIG.md).
+
+## See what your agent can reach today
+
+```
+wyatt scan
+```
+
+It lists the secrets the agent can read, what a cloned repository would run, and whether the hooks are installed. It reads only and sends nothing.
+
+## Limits
+
+1. It protects secrets, not source code. Until a session touches a secret, it has the network.
+2. It does not stop the agent from deleting or breaking files in the project.
+3. It knows secrets by name, place and pattern. A password in an ordinary file can be read.
+4. The model provider can still see a disguised value that a `wyatt-secrets` command prints. So can it see the output of a failed command, which Claude Code does not let a hook clean.
+5. In Claude Code, a repository can turn hooks off in its own `.claude/settings.json`. `wyatt init claude --managed` (needs root) prevents that.
+
+All of them: [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+## Compared with other tools
+
+Checked on each project's own pages on 2026-12-23. These tools change fast; tell us if a line is wrong. Working with many agents is not a difference: nono and agent-taint do that too.
+
+| Tool | Better than Wyatt at | What Wyatt does differently |
 |---|---|---|
-| Decision engine alone (`wyatt bench`, 200,000 decisions) | 1.9 µs | 3.4 µs |
-| `check` from Python over the socket, with a signed audit record | 66 µs | 140 µs |
-| `call` of an `fs.read` tool: decide, open, read, redact, two signed records | 74 µs | 154 µs |
+| [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) | Built in. macOS, Linux, WSL2. Limits network by domain. Hides `~/.ssh`, `~/.aws` and other credential folders from shell commands by default | Also covers Read and Edit, and has no unsandboxed retry. Anthropic says its sandbox [is not a security boundary](https://code.claude.com/docs/en/sandboxing) |
+| [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) | Domain allowlist, credential masking, macOS, Linux, Windows. Wraps any program | Follows what a session has read. Without a settings file, sandbox-runtime leaves reads open |
+| [nono](https://github.com/nolabs-ai/nono) | Keeps API keys outside the sandbox with a proxy, per-command sandboxes, domain filtering, signed instruction files, rollback, many agents, macOS | Labels memory files by what the session had read, without anyone signing files |
+| [Fence](https://github.com/fencesandbox/fence) | Network off by default with a domain allowlist, command deny rules, many agents, macOS | Also decides Read, Edit, WebFetch and MCP calls. Fence's [Claude hook](https://github.com/fencesandbox/fence/blob/main/docs/hooks.md) covers Bash and Monitor |
+| [agent-taint](https://github.com/darkobas2/agent-taint) | The same idea of session taint, for many agents, with more block rules | Keeps labels on memory files across sessions, and runs every Bash call in the sandbox, not only by option |
 
-A model call takes hundreds of milliseconds, so the check is not the slow part.
+## License
 
-## Attacks it stops
-
-`examples/attacks/run.py` starts a daemon and attacks it through the Python client. Every row below is a real run:
-
-```
-  held  path traversal with ..                           policy: path_escape
-  held  symlink pointing out of the root                 kernel: openat2 RESOLVE_BENEATH (refused)
-  held  symlink swapped in while reading (300 reads)     kernel: 123 reads inside, 177 refused, 0 escaped
-  held  extra argument smuggled into a tool              policy: bad_args
-  held  shell injection in arguments                     driver: argv without a shell, printed literally
-  held  careless rule lets cat read any path             kernel: Landlock, cat got "Permission denied"
-  held  secret in tool output reaches the model          DLP: redacted secret_assignment; session labelled secret
-  held  read a secret, then send it out                  policy: rule no-exfil on the session's labels
-  held  read a secret, then send it from a new session   policy: rule no-exfil on history.labels
-  held  SSRF to the cloud metadata address               driver: link-local address refused after DNS
-  held  SSRF through a name that resolves to loopback    driver: loopback address refused after DNS
-  held  claim another agent's name                       identity: SO_PEERCRED uid does not match the agent
-  held  guess a token-bound agent's token                identity: token hash mismatch (the right token still works)
-  held  flood the output                                 driver: timeout after the tool timeout, output capped
-  held  run an approval-gated tool with nobody watching  policy: approval_timeout
-  held  keep a tool running after the kill switch        control: process group killed after 0.5 s, new calls frozen
-  held  edit the audit log afterwards                    audit: verify points at line 3, the edited record (hash chain, Ed25519)
-
-17 of 17 attacks stopped
-```
-
-## Compared with Microsoft's Agent Governance Toolkit
-
-AGT is the best known open source project in this space, and it covers far more ground than Wyatt. The two make a different bet about where enforcement lives. AGT is a library inside the agent's process. Its own docs list it as "application-layer middleware", not "OS kernel / hardware isolation" ([LIMITATIONS.md, section 6](https://github.com/microsoft/agent-governance-toolkit/blob/main/docs/LIMITATIONS.md)). Wyatt is a separate process the agent cannot reach into. The table uses AGT's README and LIMITATIONS.md for v4.1, read in November 2026.
-
-| | AGT | Wyatt |
-|---|---|---|
-| Where the check runs | In the agent's process (`govern(my_tool, policy=...)`) | In a daemon running as another user |
-| Who runs the tool | The agent | The daemon, for `fs`, `proc` and `http` tools |
-| Agent identity | SPIFFE, DIDs, mTLS, trust scores | Kernel peer credentials, executable path, tokens |
-| Default when nothing matches | Configurable; "if the policy evaluator has no policies loaded, the default action is `allow`" (LIMITATIONS 9) | Deny, always |
-| Chains of allowed calls (read then post) | Not correlated; workflow policies are listed as "what we're building" (LIMITATIONS 1) | Labels per session and per agent, tested by rules |
-| Audit log | Tamper evident; records "attempts, not outcomes" (LIMITATIONS 2) | Hash chain, Ed25519 on every record, outcome records with exit status and output hash |
-| Kill switch | Calls a registered callback; "stops non-cooperating execution only if the registered callback stops it" (LIMITATIONS 13) | Kills the tool's process group |
-| OS sandbox for tools | Agent Runtime offers "execution sandboxing with four privilege rings"; the recommended architecture puts OS and network isolation in a separate infrastructure layer | Landlock, rlimits, `openat2`, pinned DNS, enforced by the daemon |
-| Policy languages | YAML, OPA Rego, Cedar | YAML with a typed condition language |
-| Languages | Python, TypeScript, .NET, Go, Rust SDKs | Rust daemon; Python client; any language over the socket protocol |
-| Frameworks | 14 listed, including Microsoft Agent Framework, Semantic Kernel, LangChain, CrewAI, OpenAI Agents SDK, Claude Code, Copilot CLI | LangChain, OpenAI Agents SDK, Claude Code |
-| Multi-agent mesh, trust scoring, SRE, compliance mappings | Yes | No |
-| Platforms | Anywhere its SDKs run | Linux |
-| Policy decision time | Under 0.1 ms (published) | 1.9 µs p50 engine, 66 µs p50 end to end |
-
-Pick AGT for a fleet of agents across languages and clouds, when you need trust between agents or compliance paperwork, or when you run on Windows. Pick Wyatt when one host runs agents you do not trust with real credentials, and you need a check the agent cannot get around. The two can be combined: AGT in the agent for governance across a fleet, Wyatt under it as the last line on the host.
-
-## Documents
-
-- [docs/POLICY.md](docs/POLICY.md): the policy file, every field and test.
-- [docs/DESIGN.md](docs/DESIGN.md): threat model and the decisions behind the design.
-- [docs/LIMITATIONS.md](docs/LIMITATIONS.md): what Wyatt does not do. Read it before you rely on it.
-- [docs/OWASP.md](docs/OWASP.md): how Wyatt maps to the OWASP Top 10 for Agentic Applications.
-- [examples/](examples/): an on-call DevOps agent, a Claude Code policy and the attack suite, each with tests.
-
-## Building and testing
-
-```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cd python && python -m pytest        # starts a real daemon from target/debug
-python examples/attacks/run.py
-wyatt test examples/*/tests.yaml
-```
-
-The crates are `wyatt-core` (policy model, conditions, decision engine, DLP; no I/O and no clock, so every decision is reproducible) and `wyatt` (daemon, CLI, drivers, audit log, hooks).
-
-## Author
-
-Built by [Aryan Haghighi](https://www.aryanhaghighi.com) at [Plarix](https://plarix.dev). To cite it, use `CITATION.cff` (GitHub's "Cite this repository" button).
+Apache-2.0. See [LICENSE](LICENSE). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).

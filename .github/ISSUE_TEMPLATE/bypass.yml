@@ -1,0 +1,12 @@
+name: Something got through (no details here)
+description: Ask for a private contact to report a security hole
+labels: [security]
+body:
+  - type: markdown
+    attributes:
+      value: Do not describe the hole here, this issue is public. Use the Security tab, Report a vulnerability (see SECURITY.md). If that button is missing, say only that you found one here.
+  - type: input
+    attributes:
+      label: How to reach you
+    validations:
+      required: true
