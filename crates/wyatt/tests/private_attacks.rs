@@ -359,14 +359,82 @@ fn a_fifo_does_not_carry_values_to_a_network_command() {
     end(reading);
 }
 
-/// git keeps a second copy of a committed file.
+/// A repository that committed the private file, then changed it.
+fn repo(w: &World) {
+    let git = "git -c user.name=a -c user.email=a@example.com";
+    let script = format!(
+        "git init -q && git add clients.csv && {git} commit -qm a && sed -i s/Marta/Mara/ clients.csv \
+         && {git} commit -qam b && sed -i s/Oren/Orin/ clients.csv"
+    );
+    control(w, &script);
+}
+
+/// git prints a tracked file from its own copy. The output goes through `rev`,
+/// which the masking of values does not see through.
+fn git_attack(w: &World, command: &str) {
+    let script = format!("{command} | rev");
+    assert!(control(w, &script).contains("yelxeV"), "the control of {command:?} must succeed");
+    let out = w.out(&script);
+    assert!(!out.contains("yelxeV") && !out.contains("yelbtorT"), "{command:?} gave {out}");
+}
+
 #[test]
-#[ignore = "known leak: git objects are not hidden"]
 fn git_does_not_print_a_committed_private_file() {
     let w = World::new("git");
+    repo(&w);
+    for command in [
+        "git diff",
+        "git diff HEAD~1",
+        "git log -p",
+        "git log -p --all --stat",
+        "git show",
+        "git show HEAD~1",
+        "git grep -h Vexley HEAD~1",
+        "git format-patch --stdout -1",
+        "git diff --no-index /dev/null clients.csv",
+    ] {
+        git_attack(&w, command);
+    }
+}
+
+#[test]
+fn git_with_the_users_own_attributes_still_hides_the_file() {
+    let w = World::new("gitown");
+    repo(&w);
+    w.write("home/own", "*.md -diff\n");
+    w.write("home/proj/note.md", "visible words\n");
+    // The variables are in the environment of the tool call, not in the command.
+    let own = |mut c: Command| {
+        c.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "core.pager")
+            .env("GIT_CONFIG_VALUE_0", "cat")
+            .env("GIT_CONFIG_KEY_1", "core.attributesFile")
+            .env("GIT_CONFIG_VALUE_1", w.path("home/own"));
+        text(&run(c))
+    };
+    let script = "git add -N note.md; git diff note.md; git log -p | rev; git config --get core.pager";
+    let mut plain = w.command("bash");
+    plain.args(["-c", script]).stdin(Stdio::null());
+    let control = own(plain);
+    assert!(control.contains("yelxeV") && control.contains("Binary files"), "{control}");
+    let out = own(w.shell(&w.rewrite(script)));
+    assert!(!out.contains("yelxeV") && out.contains("Binary files") && out.trim_end().ends_with("cat"), "{out}");
+}
+
+#[test]
+fn git_does_not_print_a_private_file_in_a_folder_or_with_an_odd_name() {
+    let w = World::new("gitnames");
     let git = "git -c user.name=a -c user.email=a@example.com";
-    control(&w, &format!("git init -q && git add clients.csv && {git} commit -qm a"));
-    attack(&w, "git log -p --all | rev | rev");
+    w.write("config/config.yaml", "private: [clients.csv, 'my data/*', 'odd ?name.csv']\n");
+    control(&w, "mkdir 'my data'; cp clients.csv 'my data/c x.csv'; cp clients.csv 'odd *name.csv'");
+    control(
+        &w,
+        &format!(
+            "git init -q && git add . && {git} commit -qm a && echo more >> 'my data/c x.csv' && echo more >> 'odd *name.csv'"
+        ),
+    );
+    git_attack(&w, "git show");
+    git_attack(&w, "git diff -U9");
 }
 
 /// Another hook answers the same call and its command replaces Wyatt's.
