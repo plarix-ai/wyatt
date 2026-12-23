@@ -8,7 +8,7 @@
 //!   session.labels: { contains: secret }
 //!   any:
 //!     - args.mode: read
-//!     - agent.labels: { contains: admin }
+//!     - tool: { glob: "mcp__*" }
 //! ```
 //!
 //! Keys in one map must all hold. `any`, `all` and `not` combine conditions.
@@ -86,23 +86,6 @@ impl Op {
             Op::MaxLen(_) => "max_len",
             Op::Each(_) => "each",
         }
-    }
-
-    /// Ops that test a single value and so apply per element on lists.
-    pub fn is_scalar(&self) -> bool {
-        matches!(
-            self,
-            Op::In(_)
-                | Op::NotIn(_)
-                | Op::Glob(..)
-                | Op::Regex(_)
-                | Op::Prefix(_)
-                | Op::Suffix(_)
-                | Op::Lt(_)
-                | Op::Le(_)
-                | Op::Gt(_)
-                | Op::Ge(_)
-        )
     }
 }
 
@@ -206,27 +189,11 @@ pub fn compile(v: &Value, at: &str) -> Result<Cond, PolicyError> {
 }
 
 fn check_field(f: &str, at: &str) -> Result<(), PolicyError> {
-    const ROOTS: &[&str] = &[
-        "tool",
-        "agent",
-        "agent.labels",
-        "session.labels",
-        "session.calls",
-        "session.tools",
-        "history.labels",
-        "time.hour",
-        "time.weekday",
-        "args",
-    ];
+    const ROOTS: &[&str] = &["tool", "session.labels", "time.hour", "time.weekday", "args"];
     if ROOTS.contains(&f) || f.strip_prefix("args.").is_some_and(|r| !r.is_empty()) {
         return Ok(());
     }
-    Err(err(
-        at,
-        format!(
-            "unknown field `{f}`; use args.<name>, tool, agent, agent.labels, session.labels, session.calls, session.tools, time.hour or time.weekday"
-        ),
-    ))
+    Err(err(at, format!("unknown field `{f}`; use args.<name>, tool, session.labels, time.hour or time.weekday")))
 }
 
 fn compile_ops(v: &Value, at: &str) -> Result<Vec<Op>, PolicyError> {
