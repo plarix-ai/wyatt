@@ -41,15 +41,16 @@ pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsStrin
             return Err(io::Error::new(io::ErrorKind::Unsupported, "private files need Linux"));
         }
         // A brokered command is checked twice: here, and again inside.
+        let git = if spec.keep { Vec::new() } else { crate::gitattrs::prepare(&spec.hide, &mut spec.protect)? };
         let home = crate::paths::home();
         let broker = brokered.then(|| broker::prepare(command, &home, &mut spec.hide, &spec.write)).transpose()?;
         let plain = sandbox::confine(&spec, state, command)?;
         match broker {
-            Some(b) => Ok((b.command()?, b.token)),
-            None => Ok((plain, None)),
+            Some(b) => Ok((b.command()?, b.token, git)),
+            None => Ok((plain, None, git)),
         }
     });
-    let (mut c, token) = match confined {
+    let (mut c, token, git) = match confined {
         Ok(c) => c,
         Err(e) => {
             eprintln!("wyatt: the sandbox could not be set up, so the command did not run: {e}");
@@ -62,6 +63,7 @@ pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsStrin
             c.env_remove(&name);
         }
     }
+    c.envs(git);
     // After the sweep above: this one is meant for the command.
     if let Some(token) = token {
         c.env("GH_TOKEN", token);
