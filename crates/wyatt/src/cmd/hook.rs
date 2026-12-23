@@ -1,7 +1,6 @@
-//! `wyatt hook claude-code`: one short process per hook event.
+//! `wyatt hook <agent>`: one short process per hook event. Each adapter maps
+//! its agent's JSON to a [`crate::session`] event and the reply back.
 
-/// Returns the process exit code: 0, or 2 to block a tool call.
-pub fn claude_code() -> u8 {
-    eprintln!("wyatt: the hook is not built yet, so this call is blocked");
-    2
-}
+mod claude;
+
+pub use claude::claude_code;

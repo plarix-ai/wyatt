@@ -1,11 +1,15 @@
+mod agents;
 mod audit;
 mod broker;
 mod clock;
 mod cmd;
+mod config;
 mod guard;
 mod paths;
 mod sandbox;
 mod secrets;
+mod session;
+mod spec;
 mod state;
 mod term;
 
@@ -100,6 +104,17 @@ enum Cmd {
         /// State directory [env: WYATT_STATE]
         #[arg(long)]
         state: Option<PathBuf>,
+        /// Take the lists from a spec the hook wrote, instead of the flags.
+        #[arg(long, conflicts_with_all = ["hide", "protect", "write", "no_net", "keep_env"])]
+        spec: Option<String>,
+        /// The command is one string, a simple `git` or `gh` command that may
+        /// use its credential. Checked again inside the sandbox.
+        #[arg(long)]
+        brokered: bool,
+        /// Throw away everything the command writes. DIR is an empty private
+        /// directory to keep the changes in; delete it afterwards.
+        #[arg(long, value_name = "DIR")]
+        scratch: Option<PathBuf>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -151,6 +166,16 @@ enum Cmd {
 enum HookCmd {
     /// Answer one Claude Code hook event from standard input.
     ClaudeCode,
+    /// Run a wyatt-secrets command: throw its writes away and redact the env
+    /// values from its output.
+    Secrets {
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        env_file: Vec<PathBuf>,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -160,6 +185,9 @@ enum AgentCmd {
         /// Settings file to change [default: $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json]
         #[arg(long)]
         settings: Option<PathBuf>,
+        /// Use the managed settings file, which no project can override. Needs root.
+        #[arg(long)]
+        managed: bool,
         /// Print the change and write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -227,13 +255,33 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
-        Cmd::Exec { hide, protect, write, no_net, keep_env, state, command } => {
-            let spec = sandbox::Spec { hide, protect, write, net: !no_net };
-            Ok(ExitCode::from(cmd::exec::run(&spec, &state.unwrap_or_else(paths::state_dir), &keep_env, &command)))
+        Cmd::Exec { hide, protect, write, no_net, keep_env, state, spec, brokered, scratch, command } => {
+            let state = state.unwrap_or_else(paths::state_dir);
+            let loaded = match spec {
+                Some(id) => spec::take(&state, &id),
+                None => Ok((sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
+            };
+            Ok(ExitCode::from(match loaded {
+                Ok((mut spec, keep_env)) => {
+                    spec.scratch = scratch;
+                    cmd::exec::run(spec, &state, &keep_env, &command, brokered)
+                }
+                Err(e) => {
+                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e}");
+                    125
+                }
+            }))
         }
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
-        Cmd::Init { agent: AgentCmd::Claude { settings, dry_run } } => ok(cmd::init::install(settings, dry_run)),
-        Cmd::Uninstall { agent: AgentCmd::Claude { settings, dry_run } } => ok(cmd::init::remove(settings, dry_run)),
+        Cmd::Hook { cmd: HookCmd::Secrets { state, env_file, command } } => {
+            session::secrets_run(&state, &env_file, &command).map(ExitCode::from)
+        }
+        Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
+            ok(cmd::init::install(settings, managed, dry_run))
+        }
+        Cmd::Uninstall { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
+            ok(cmd::init::remove(settings, managed, dry_run))
+        }
         Cmd::Scan { project, json } => cmd::scan::run(&project, json).and_then(|clean| done(clean, 1)),
         Cmd::Labels { json } => ok(cmd::labels::list(json)),
         Cmd::Trust { target } => ok(cmd::labels::trust(&target)),

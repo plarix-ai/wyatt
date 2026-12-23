@@ -15,18 +15,9 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::cmd::init::EVENTS;
 use crate::{paths, sandbox, secrets, term};
 
-/// The events `wyatt init` hooks. All of them must be there.
-const EVENTS: &[&str] = &[
-    "PreToolUse",
-    "PostToolUse",
-    "PostToolUseFailure",
-    "SessionStart",
-    "InstructionsLoaded",
-    "ConfigChange",
-    "SessionEnd",
-];
 const MANAGED_FIX: &str = "wyatt init claude --managed";
 const INIT_FIX: &str = "wyatt init claude";
 /// MCP servers that only work on local data they keep themselves.
@@ -116,11 +107,7 @@ pub fn run(project: &Path, json: bool) -> anyhow::Result<bool> {
     let places = Places {
         project: fs::canonicalize(project).with_context(|| format!("project {}", project.display()))?,
         claude,
-        managed: PathBuf::from(if cfg!(target_os = "macos") {
-            "/Library/Application Support/ClaudeCode"
-        } else {
-            "/etc/claude-code"
-        }),
+        managed: paths::managed_settings().parent().map(PathBuf::from).unwrap_or_default(),
         config: paths::config_dir(),
         env: env::vars_os().filter_map(|(name, _)| name.into_string().ok()).collect(),
         home,

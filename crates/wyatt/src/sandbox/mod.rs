@@ -1,13 +1,56 @@
 //! What the sandbox is asked to do, and the parts every platform shares. The
 //! kernel side is in the platform module.
 
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::{ffi::OsString, path::Path, process::Command};
 
-pub use linux::enter;
+#[cfg(target_os = "macos")]
+pub use macos::confine;
+
+/// Confines this process and returns `command`, ready to become it.
+#[cfg(target_os = "linux")]
+pub fn confine(spec: &Spec, state: &Path, command: &[OsString]) -> io::Result<Command> {
+    linux::enter(spec, state).map_err(apparmor_hint)?;
+    let mut c = Command::new(&command[0]);
+    c.args(&command[1..]);
+    Ok(c)
+}
+
+/// Inside a user namespace a command holds every capability over it, which is
+/// the kernel surface Ubuntu closes. So none may be made below the sandbox's
+/// own. Landlock then keeps the limit from being raised, even by root.
+#[cfg(target_os = "linux")]
+fn forbid_nested_userns() -> io::Result<()> {
+    fs::write("/proc/sys/user/max_user_namespaces", "0").map_err(ctx("forbidding nested user namespaces"))
+}
+
+/// Ubuntu 23.10 and later lets only programs with an AppArmor profile use user
+/// namespaces, so a failure there has to name the one command that fixes it.
+#[cfg(target_os = "linux")]
+fn apparmor_hint(e: io::Error) -> io::Error {
+    let restricted = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
+    if !restricted.is_ok_and(|v| v.trim() == "1") {
+        return e;
+    }
+    let profile = crate::paths::home().join(".local/share/wyatt/wyatt.apparmor");
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{e}\nwyatt: Ubuntu's AppArmor blocks user namespaces. Load Wyatt's profile once:\n  \
+             sudo sh -c 'install -m 644 \"{}\" /etc/apparmor.d/wyatt && apparmor_parser -r /etc/apparmor.d/wyatt'\n\
+             wyatt: the profile covers wyatt in ~/.local/bin and /usr/local/bin only",
+            profile.display()
+        ),
+    )
+}
 
 #[derive(Debug, Default)]
 pub struct Spec {
@@ -19,6 +62,15 @@ pub struct Spec {
     pub write: Vec<PathBuf>,
     /// Leave the network on.
     pub net: bool,
+    /// An empty private directory, made and deleted by the caller. When set,
+    /// nothing the command writes is visible outside or survives: `write`
+    /// directories are overlays with their changes in here, temp directories
+    /// are private and empty, and every process dies with the command.
+    ///
+    /// macOS has no overlays. Its version makes the `write` directories
+    /// read-only and gives the command a private `TMPDIR`; until then
+    /// `wyatt exec` refuses the flag there.
+    pub scratch: Option<PathBuf>,
 }
 
 fn ctx(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> io::Error {

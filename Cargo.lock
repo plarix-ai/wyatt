@@ -599,12 +599,13 @@ dependencies = [
 
 [[package]]
 name = "wyatt"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
  "ed25519-dalek",
  "getrandom",
+ "globset",
  "hex",
  "libc",
  "serde",
@@ -616,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "wyatt-core"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "globset",
  "hex",

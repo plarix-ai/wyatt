@@ -1,13 +1,430 @@
-//! `wyatt init` and `wyatt uninstall`.
+//! `wyatt init` and `wyatt uninstall`: merge Wyatt's hooks into Claude Code's
+//! settings and take exactly those out again. Every other key, hook and the
+//! order of keys stay as they were.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 
-pub fn install(_settings: Option<PathBuf>, _dry_run: bool) -> anyhow::Result<()> {
-    bail!("not built yet")
+use crate::{clock, paths};
+
+pub const EVENTS: &[&str] = &[
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SessionStart",
+    "InstructionsLoaded",
+    "ConfigChange",
+    "SessionEnd",
+];
+
+/// What ends the command of every hook Wyatt installs.
+pub const HOOK_ARGS: &str = "hook claude-code";
+
+const NOT_COVERED: &str = "Not covered: a repository whose settings set \"disableAllHooks\" turns these hooks off; \
+    `wyatt init claude --managed` installs hooks it cannot turn off.";
+
+/// JSON that remembers the order of its keys, so a settings file reads the
+/// same after a change.
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Scalar(serde_json::Value),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
 }
 
-pub fn remove(_settings: Option<PathBuf>, _dry_run: bool) -> anyhow::Result<()> {
-    bail!("not built yet")
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Json, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Json;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Scalar(serde_json::Value::Null))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+                Ok(Json::Scalar(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
+                Ok(Json::Scalar(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
+                Ok(Json::Scalar(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Json, E> {
+                Ok(Json::Scalar(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+                Ok(Json::Scalar(v.into()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Json::Array(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = a.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(Json::Object(out))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl Serialize for Json {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Json::Scalar(v) => v.serialize(s),
+            Json::Array(a) => a.serialize(s),
+            Json::Object(o) => {
+                let mut m = s.serialize_map(Some(o.len()))?;
+                for (k, v) in o {
+                    m.serialize_entry(k, v)?;
+                }
+                m.end()
+            }
+        }
+    }
+}
+
+impl Json {
+    fn str(s: &str) -> Json {
+        Json::Scalar(s.into())
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Json::Scalar(v) => v.as_str(),
+            _ => None,
+        }
+    }
+
+    /// The value at `key`, made from `empty` if absent.
+    fn entry(&mut self, key: &str, empty: Json) -> anyhow::Result<&mut Json> {
+        let Json::Object(o) = self else { bail!("the settings hold something other than an object above `{key}`") };
+        let i = match o.iter().position(|(k, _)| k == key) {
+            Some(i) => i,
+            None => {
+                o.push((key.into(), empty));
+                o.len() - 1
+            }
+        };
+        Ok(&mut o[i].1)
+    }
+}
+
+fn is_ours(hook: &Json) -> bool {
+    hook.get("command").and_then(Json::text).is_some_and(|c| c.ends_with(HOOK_ARGS) && c.contains("wyatt"))
+}
+
+/// Takes Wyatt's hooks out, and whatever only held them.
+fn strip(settings: &mut Json) {
+    let Json::Object(top) = settings else { return };
+    let Some(at) = top.iter().position(|(k, _)| k == "hooks") else { return };
+    let Json::Object(events) = &mut top[at].1 else { return };
+    let mut removed = false;
+    events.retain_mut(|(_, groups)| {
+        let Json::Array(groups) = groups else { return true };
+        let mut emptied = false;
+        groups.retain_mut(|group| {
+            let Json::Object(fields) = group else { return true };
+            let Some((_, Json::Array(hooks))) = fields.iter_mut().find(|(k, _)| k == "hooks") else { return true };
+            let before = hooks.len();
+            hooks.retain(|h| !is_ours(h));
+            let ours_only = hooks.is_empty() && before > 0;
+            emptied |= ours_only;
+            removed |= before != hooks.len();
+            !ours_only
+        });
+        !(groups.is_empty() && emptied)
+    });
+    if events.is_empty() && removed {
+        top.remove(at);
+    }
+}
+
+fn add_hooks(settings: &mut Json, command: &str) -> anyhow::Result<()> {
+    let hook = Json::Object(vec![
+        ("type".into(), Json::str("command")),
+        ("command".into(), Json::str(command)),
+        ("timeout".into(), Json::Scalar(30.into())),
+        ("onFailure".into(), Json::str("block")),
+    ]);
+    let group = Json::Object(vec![("matcher".into(), Json::str("*")), ("hooks".into(), Json::Array(vec![hook]))]);
+    let hooks = settings.entry("hooks", Json::Object(Vec::new()))?;
+    for event in EVENTS {
+        let Json::Array(groups) = hooks.entry(event, Json::Array(Vec::new()))? else {
+            bail!("`hooks.{event}` in the settings is not a list");
+        };
+        groups.push(group.clone());
+    }
+    Ok(())
+}
+
+/// Whether the file already holds exactly these hooks, wherever they sit.
+fn installed(settings: &Json, command: &str) -> bool {
+    EVENTS.iter().all(|event| {
+        let Some(Json::Array(groups)) = settings.get("hooks").and_then(|h| h.get(event)) else { return false };
+        groups.iter().any(|g| {
+            let Some(Json::Array(hooks)) = g.get("hooks") else { return false };
+            g.get("matcher").and_then(Json::text) == Some("*")
+                && hooks.iter().any(|h| h.get("command").and_then(Json::text) == Some(command))
+        })
+    })
+}
+
+fn matches_bash(matcher: &str) -> bool {
+    // Anything with regex syntax counts: better to warn once too often.
+    matcher.is_empty()
+        || matcher.split('|').any(|m| m == "Bash" || m.contains(['*', '.', '^', '$', '(', '[', '+', '?']))
+}
+
+/// Other PreToolUse hooks that see Bash calls. One of them that also rewrites
+/// the command could undo the sandbox.
+fn rivals(settings: &Json) -> Vec<String> {
+    let Some(Json::Array(groups)) = settings.get("hooks").and_then(|h| h.get("PreToolUse")) else { return Vec::new() };
+    groups
+        .iter()
+        .filter(|g| matches_bash(g.get("matcher").and_then(Json::text).unwrap_or("")))
+        .filter_map(|g| match g.get("hooks") {
+            Some(Json::Array(h)) => Some(h),
+            _ => None,
+        })
+        .flatten()
+        .filter(|h| !is_ours(h))
+        .map(|h| h.get("command").or(h.get("url")).and_then(Json::text).unwrap_or("(not a command)").to_string())
+        .collect()
+}
+
+fn warn_about_rivals(settings: &Json) {
+    let mut all = rivals(settings);
+    for file in [".claude/settings.json", ".claude/settings.local.json"] {
+        if let Ok((_, project)) = read(Path::new(file)) {
+            all.extend(rivals(&project));
+        }
+    }
+    for command in all {
+        println!(
+            "warning: another PreToolUse hook also sees Bash commands: {command}\n         \
+             If it rewrites commands, it and Wyatt can undo each other. Remove it or check what it does."
+        );
+    }
+}
+
+/// The text of the file and what it holds. A missing or empty file holds `{}`.
+fn read(path: &Path) -> anyhow::Result<(String, Json)> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context(format!("reading {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok((text, Json::Object(Vec::new())));
+    }
+    let json: Json = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not valid JSON, so it is left as it is", path.display()))?;
+    if !matches!(json, Json::Object(_)) {
+        bail!("{} does not hold a JSON object, so it is left as it is", path.display());
+    }
+    Ok((text, json))
+}
+
+/// The lines that differ, with `-` and `+`.
+fn diff(old: &str, new: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let mut common = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            common[i][j] = if a[i] == b[j] { common[i + 1][j + 1] + 1 } else { common[i + 1][j].max(common[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, String::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out += &format!(" {}\n", a[i]);
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && common[i + 1][j] >= common[i][j + 1]) {
+            out += &format!("-{}\n", a[i]);
+            i += 1;
+        } else {
+            out += &format!("+{}\n", b[j]);
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Writes through a symlink, keeps a copy of what was there and keeps the
+/// file's mode. A managed file must be readable by the user who runs Claude.
+fn write(path: &Path, old: &str, new: &str, managed: bool) -> anyhow::Result<()> {
+    let target = paths::canonical(&std::path::absolute(path)?);
+    let dir = target.parent().context("the settings path has no directory")?;
+    fs::DirBuilder::new().recursive(true).mode(if managed { 0o755 } else { 0o700 }).create(dir)?;
+    let mode = fs::metadata(&target).map_or(if managed { 0o644 } else { 0o600 }, |m| m.permissions().mode() & 0o777);
+    let name = target.file_name().and_then(OsStr::to_str).context("the settings file has no name")?;
+    if !old.is_empty() {
+        let mut backup = dir.join(format!("{name}.wyatt-backup"));
+        if backup.exists() {
+            backup = dir.join(format!("{name}.wyatt-backup-{}", clock::now_ms()));
+        }
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&backup)?;
+        f.write_all(old.as_bytes())?;
+        println!("Backup: {}", backup.display());
+    }
+    let tmp = dir.join(format!(".{name}.wyatt-{}", std::process::id()));
+    fs::write(&tmp, new)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))
+}
+
+fn settings_path(settings: Option<PathBuf>, managed: bool) -> PathBuf {
+    settings.unwrap_or_else(|| {
+        if managed {
+            return paths::managed_settings();
+        }
+        let dirs = paths::claude_dirs();
+        dirs[dirs.len() - 1].join("settings.json")
+    })
+}
+
+fn root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Runs `wyatt exec` for real. Under sudo it runs as the person who will use
+/// it, because what root may do says nothing about them.
+fn prove_sandbox(exe: &Path) -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("wyatt-proof-{}-{}", std::process::id(), clock::now_ms()));
+    let mut c = Command::new(exe);
+    c.arg("exec").arg("--state").arg(&dir).args(["--no-net", "--", "true"]);
+    let id = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
+    if let (true, Some(uid), Some(gid)) = (root(), id("SUDO_UID"), id("SUDO_GID")) {
+        c.uid(uid).gid(gid);
+    }
+    let out = c.output().context("running `wyatt exec`")?;
+    let _ = fs::remove_dir_all(&dir);
+    if out.status.success() {
+        return Ok(());
+    }
+    bail!(
+        "the sandbox does not work on this machine, so nothing was installed.\n{}\n\
+         Fix: on Ubuntu 23.10 or later run\n  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\n\
+         and add the line to /etc/sysctl.d/ to keep it. Wyatt also needs Linux 5.13 or later with Landlock, \
+         and does not work inside a container that forbids user namespaces.",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// The managed file is run by everyone, so the agent must not be able to swap
+/// the program it names.
+fn check_managed_binary(exe: &Path) -> anyhow::Result<()> {
+    let in_home = exe.starts_with("/home") || exe.starts_with(paths::canonical(&paths::home()));
+    if in_home && fs::metadata(exe)?.uid() != 0 {
+        bail!(
+            "{} is in your home directory, where the agent could replace it. First run\n  \
+             sudo install -m 755 {} /usr/local/bin/wyatt\nand then\n  sudo /usr/local/bin/wyatt init claude --managed",
+            exe.display(),
+            exe.display()
+        );
+    }
+    Ok(())
+}
+
+fn hook_command(exe: &Path) -> anyhow::Result<String> {
+    let exe = exe.to_str().context("the path of the wyatt binary is not UTF-8")?;
+    Ok(format!("'{}' {HOOK_ARGS}", exe.replace('\'', r"'\''")))
+}
+
+/// The one file that needs root: says how to get it and writes nothing.
+fn need_root(path: &Path, managed: bool, dry_run: bool, verb: &str) -> anyhow::Result<()> {
+    if managed && !dry_run && path == paths::managed_settings() && !root() {
+        let exe = std::env::current_exe()?;
+        bail!(
+            "{} needs root, so nothing was written. Run:\n  sudo {} {verb} claude --managed",
+            path.display(),
+            exe.display()
+        );
+    }
+    Ok(())
+}
+
+/// Compares, shows or writes the change. Returns false if there is none.
+fn apply(path: &Path, old: &str, before: &Json, after: &Json, managed: bool, dry_run: bool) -> anyhow::Result<bool> {
+    if before == after {
+        return Ok(false);
+    }
+    let new = format!("{}\n", serde_json::to_string_pretty(after)?);
+    if dry_run {
+        print!("{}:\n{}", path.display(), diff(old, &new));
+    } else {
+        write(path, old, &new, managed)?;
+    }
+    Ok(true)
+}
+
+pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow::Result<()> {
+    let path = settings_path(settings, managed);
+    let exe = std::env::current_exe()?;
+    if managed {
+        check_managed_binary(&exe)?;
+    }
+    need_root(&path, managed, dry_run, "init")?;
+    let command = hook_command(&exe)?;
+    let (old, before) = read(&path)?;
+    if !dry_run {
+        prove_sandbox(&exe)?;
+    }
+    let mut after = before.clone();
+    if !installed(&after, &command) {
+        strip(&mut after);
+        add_hooks(&mut after, &command)?;
+    }
+    let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
+    if !dry_run {
+        let what = if changed { "Installed in" } else { "Already installed in" };
+        println!("{what} {}. Restart Claude Code to use it.", path.display());
+    }
+    warn_about_rivals(&after);
+    if !managed {
+        println!("{NOT_COVERED}");
+    }
+    Ok(())
+}
+
+pub fn remove(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow::Result<()> {
+    let path = settings_path(settings, managed);
+    need_root(&path, managed, dry_run, "uninstall")?;
+    let (old, before) = read(&path)?;
+    let mut after = before.clone();
+    strip(&mut after);
+    let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
+    if !dry_run {
+        let what = if changed { "Removed from" } else { "Wyatt was not in" };
+        println!("{what} {}", path.display());
+    }
+    Ok(())
 }
