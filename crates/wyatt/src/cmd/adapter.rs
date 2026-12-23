@@ -3,7 +3,7 @@
 //! docs/ADAPTERS.md.
 
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use wyatt_core::Verdict;
 
 use crate::agents::{Agent, CODEX};
+use crate::cmd::private;
 use crate::session::{self, Call, Context, Event, Kind, Reply};
 
 const BLOCK: u8 = 2;
@@ -82,6 +83,10 @@ struct Request {
     input: Value,
     #[serde(default)]
     output: Value,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// The call of a `before` or `after` event, after checking that the input holds
@@ -106,8 +111,42 @@ fn call(kind: &str, tool: String, input: Value) -> anyhow::Result<Call> {
     Ok(Call { kind, name: tool, input })
 }
 
+/// The labeled version of a typed prompt that holds a private value.
+fn check_prompt(agent: &str, session: &str, cwd: &Path, prompt: &str) -> anyhow::Result<Option<String>> {
+    let state = private::open()?;
+    let project = private::project(&state, session, None, cwd)?;
+    let labeled = private::check_prompt(&state, &project, prompt)?;
+    if labeled.is_some() {
+        private::record_block(&state, agent, session)?;
+    }
+    Ok(labeled)
+}
+
+/// `prompt` and `display`: what a person types and reads.
+fn person_reply(r: &Request) -> anyhow::Result<Value> {
+    if r.event == "prompt" {
+        let prompt = r.prompt.as_deref().context("a `prompt` event needs `prompt`")?;
+        return Ok(match check_prompt(OTHER.name, &r.session, &r.cwd, prompt)? {
+            Some(labeled) => json!({ "decision": "deny", "reason": private::BLOCKED, "output": labeled }),
+            None => json!({ "decision": "allow", "reason": "" }),
+        });
+    }
+    let shown = r.text.as_deref().context("a `display` event needs `text`")?;
+    let state = private::open()?;
+    let project = private::project(&state, &r.session, None, &r.cwd)?;
+    let mut reply = json!({ "decision": "allow", "reason": "" });
+    if let Some(values) = private::display(&state, &project, shown)? {
+        reply["output"] = values.into();
+    }
+    Ok(reply)
+}
+
 fn json_reply(text: &str) -> anyhow::Result<Value> {
     let r: Request = serde_json::from_str(text).context("the event is not a valid request")?;
+    if matches!(r.event.as_str(), "prompt" | "display") {
+        context(&OTHER, r.session.clone(), r.cwd.clone())?;
+        return person_reply(&r);
+    }
     let event = match r.event.as_str() {
         "before" => Event::Before(call(&r.kind, r.tool, r.input)?),
         "after" => Event::After { call: call(&r.kind, r.tool, r.input)?, output: r.output },
@@ -139,7 +178,12 @@ struct CodexEvent {
     tool_input: Value,
     tool_response: Value,
     source: String,
+    prompt: String,
 }
+
+/// Codex shows labels as they are, so the model has to say how to read them.
+const NO_DISPLAY: &str = " The user's screen shows labels such as [[NAME_1]], not the values: tell them that \
+    `wyatt show` prints the real answer, from a file or from standard input.";
 
 /// The files an `apply_patch` call touches.
 fn patched_files(patch: &str) -> Vec<&str> {
@@ -185,8 +229,15 @@ fn codex_reply(text: &str) -> anyhow::Result<Option<Value>> {
         "PostToolUse" => Event::After { call: codex_call(&e.tool_name, &e.tool_input)?, output: e.tool_response },
         "SessionStart" => Event::Start { source: e.source },
         "SessionEnd" => Event::End,
+        "UserPromptSubmit" => {
+            let labeled = check_prompt(CODEX.name, &e.session_id, &e.cwd, &e.prompt)?;
+            return Ok(
+                labeled.map(|l| json!({ "decision": "block", "reason": format!("{}\n\n{l}", private::BLOCKED) }))
+            );
+        }
         _ => return Ok(None),
     };
+    let cwd = e.cwd.clone();
     let a = session::handle(context(&CODEX, e.session_id, e.cwd)?, event)?;
     let name = e.hook_event_name.as_str();
     Ok(match name {
@@ -211,9 +262,15 @@ fn codex_reply(text: &str) -> anyhow::Result<Option<Value>> {
             let text = output.as_str().map_or_else(|| output.to_string(), String::from);
             json!({ "decision": "block", "reason": format!("wyatt removed secrets from this output:\n{text}") })
         }),
-        "SessionStart" => {
-            a.note.map(|note| json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": note } }))
-        }
+        "SessionStart" => match a.note {
+            Some(mut note) => {
+                if private::has_private_files(&cwd)? {
+                    note.push_str(NO_DISPLAY);
+                }
+                Some(json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": note } }))
+            }
+            None => None,
+        },
         _ => None,
     })
 }
