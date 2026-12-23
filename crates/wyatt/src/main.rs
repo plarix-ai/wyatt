@@ -20,9 +20,10 @@ use clap::{Parser, Subcommand};
 
 /// Lets a coding agent run on auto-approve without leaking your secrets.
 ///
-/// Wyatt hooks into Claude Code. Secret files cannot be read, shell commands
-/// run in a kernel sandbox, and a session that has touched a secret cannot
-/// send anything out. Every decision goes into a signed log.
+/// Wyatt hooks into Claude Code. Secret files cannot be read, private files can
+/// be used without the model seeing their values, shell commands run in a
+/// kernel sandbox, and a session that has touched a secret cannot send
+/// anything out. Every decision goes into a signed log.
 #[derive(Parser)]
 #[command(name = "wyatt", version, max_term_width = 100)]
 struct Cli {
@@ -165,6 +166,34 @@ enum Cmd {
     Trust {
         /// A path, or a session id from `wyatt labels`.
         target: String,
+    },
+    /// Print a file or standard input with the private values filled in.
+    Show { file: Option<PathBuf> },
+    /// Replace private values in standard input with labels.
+    Label {
+        /// Treat the input as a private text: also label emails, numbers and the like.
+        #[arg(long, conflicts_with = "table")]
+        text: bool,
+        /// Treat the input as a private table: label every cell.
+        #[arg(long)]
+        table: bool,
+    },
+    /// Name private values, or list their labels.
+    Private {
+        #[command(subcommand)]
+        cmd: PrivateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrivateCmd {
+    /// Make a value private in this project, whatever file it is in.
+    Add { value: String },
+    /// List the private files and the labels of each column.
+    List {
+        /// Print the values too.
+        #[arg(long)]
+        show: bool,
     },
 }
 
@@ -343,6 +372,10 @@ fn main() -> ExitCode {
         Cmd::Scan { project, json } => cmd::scan::run(&project, json).and_then(|clean| done(clean, 1)),
         Cmd::Labels { json } => ok(cmd::labels::list(json)),
         Cmd::Trust { target } => ok(cmd::labels::trust(&target)),
+        Cmd::Show { file } => ok(cmd::private::show(file.as_deref())),
+        Cmd::Label { text, table } => ok(cmd::private::label(text, table)),
+        Cmd::Private { cmd: PrivateCmd::Add { value } } => ok(cmd::private::add(&value)),
+        Cmd::Private { cmd: PrivateCmd::List { show } } => ok(cmd::private::list(show)),
         Cmd::Audit { state, cmd } => {
             let state = state.unwrap_or_else(paths::state_dir);
             match cmd {

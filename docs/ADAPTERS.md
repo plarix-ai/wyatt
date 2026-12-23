@@ -16,13 +16,15 @@ Request:
 
 | Key | Needed | Holds |
 |---|---|---|
-| `event` | yes | `before` or `after` a tool call, `start` or `end` of a session |
+| `event` | yes | `before` or `after` a tool call, `start` or `end` of a session, a typed `prompt`, or a `display` of a reply |
 | `session` | yes | your id for the session: letters, digits, `-`, `_`. Labels stick to it |
 | `cwd` | yes | absolute path of the working directory. The first one seen is the project |
 | `kind` | for `before`, `after` | `shell`, `read`, `write`, `search`, `fetch`, `mcp` or `other` |
 | `tool` | for `mcp` | your name for the tool, used by policy rules and the log. For `mcp` it is `server__tool` |
 | `input` | by kind | `shell`: `command`. `read` and `write`: `path` or `paths`. `search`: `path`, or none for `cwd` |
 | `output` | for `after` | what the call returned, any JSON |
+| `prompt` | for `prompt` | the text your user typed |
+| `text` | for `display` | the text you are about to show your user |
 
 Reply:
 
@@ -31,10 +33,26 @@ Reply:
 | `decision` | `allow`, `ask` or `deny`. On `ask`, run the call only if your user says yes |
 | `reason` | why, for the model and the user |
 | `input` | if present, run the call with this instead. For `shell`, `command` is the sandboxed command line |
-| `output` | if present, show the model this instead: secrets are cut out |
+| `output` | if present, show the model this instead: secrets are cut out. For `prompt` and `display`, see below |
 | `note` | on `start`, text to add to the system prompt |
 
 Exit code 0 means there is an answer. Exit code 2 means blocked: an unknown event or kind, a missing field, a broken config. Treat any other exit code, a crash or a timeout as blocked too.
+
+### Private values: `prompt` and `display`
+
+Send `prompt` before what your user typed reaches the model. If it holds a private value, the answer is `deny` and `output` is the same text with labels. Do not send the original; give your user the labeled one.
+
+```json
+{"event":"prompt","session":"s1","cwd":"/work/app","prompt":"call Marta Vexley"}
+{"decision":"deny","reason":"wyatt: this prompt holds private values, so it was not sent. Send this instead:","output":"call [[NAME_1]]"}
+```
+
+Send `display` for text on its way to the screen. `output`, if present, holds the values. Show it to your user only: never add it to the conversation. If the call fails, show the original.
+
+```json
+{"event":"display","session":"s1","cwd":"/work/app","text":"I called [[NAME_1]]."}
+{"decision":"allow","reason":"","output":"I called Marta Vexley."}
+```
 
 Working loops, without a framework: [Python](../examples/adapters/loop.py) and [TypeScript](../examples/adapters/loop.ts) (Node 22.6 or newer). Set `WYATT` if `wyatt` is not on your `PATH`.
 
@@ -57,6 +75,8 @@ wyatt init codex
 codex                        # then type /hooks and trust Wyatt's hooks
 wyatt scan                   # says whether the hook is on
 ```
+
+A typed prompt that holds a private value is blocked and you get the labeled one. Codex has no hook for what it shows, so replies keep their labels: `wyatt show` prints them with the values. After an upgrade, run `init` again and trust the new hook with `/hooks`, or prompts are not checked.
 
 `wyatt uninstall codex` takes it out again. `init` changes two files in `~/.codex` (or `CODEX_HOME`): it adds hooks to `hooks.json`, and it lets Codex's `workspace-write` sandbox write Wyatt's state directory in `config.toml`. If `config.toml` already has a `[sandbox_workspace_write]` table, `init` prints the line to add instead of editing it.
 

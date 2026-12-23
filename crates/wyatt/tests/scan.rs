@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 const SECRET: &str = "SENTINEL-do-not-leak";
-const EVENTS: [&str; 7] = [
+const EVENTS: [&str; 9] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
@@ -16,6 +16,8 @@ const EVENTS: [&str; 7] = [
     "InstructionsLoaded",
     "ConfigChange",
     "SessionEnd",
+    "UserPromptSubmit",
+    "MessageDisplay",
 ];
 
 struct Home(PathBuf);
@@ -134,10 +136,10 @@ fn a_partial_hook_is_reported() {
     assert_eq!(code, 1);
     assert_eq!(r["hook"]["installed"], true);
     assert_eq!(r["hook"]["complete"], false);
-    assert_eq!(r["hook"]["missing"].as_array().unwrap().len(), 5);
+    assert_eq!(r["hook"]["missing"].as_array().unwrap().len(), 7);
     let gone = json!({"hooks": {"PreToolUse": [{"hooks": [{"command": "'/no/wyatt' hook claude-code"}]}]}});
     h.write(".claude/settings.json", &gone.to_string());
-    assert_eq!(h.json(&[]).1["hook"]["missing"].as_array().unwrap().len(), 7, "a missing binary does not count");
+    assert_eq!(h.json(&[]).1["hook"]["missing"].as_array().unwrap().len(), 9, "a missing binary does not count");
 }
 
 #[test]
