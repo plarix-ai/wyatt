@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use wyatt_core::labels::{self, Cells, Form, Masker, Seen, Vault};
 
 use super::commit::Changes;
-use super::line::{Scratch, run_to_end, script};
+use super::line::{Scratch, run_cleaned, script};
 use super::{Secrets, Turn, runs};
 use crate::audit::Audit;
 use crate::config::{self, Config};
@@ -411,7 +411,7 @@ pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow
 
     outlive_signals();
     let live = Arc::new(Mutex::new(live));
-    let code = run_to_end(
+    let code = run_cleaned(
         &command,
         Arc::new(move |line| {
             let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);

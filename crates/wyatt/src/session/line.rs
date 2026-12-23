@@ -12,7 +12,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
 
 use anyhow::Context as _;
 use wyatt_core::dlp::{Dlp, Findings};
@@ -404,7 +403,7 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
     let scratch = Scratch::new(state)?;
     let command = scratch.take_writes(command)?;
     let redactor = plain.with_values(values);
-    run_to_end(
+    run_cleaned(
         &command,
         Arc::new(move |line| match redactor.redact_str(line, &mut Findings::new()) {
             Cow::Borrowed(_) => None,
@@ -414,19 +413,9 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
 }
 
 /// Runs `command` with `clean` between it and whoever reads its output, and
-/// returns its exit code.
+/// returns its exit code. Only for a command that nothing outlives: all of its
+/// output is read, however long the cleaning takes.
 pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
-    // A process left running keeps the pipes open; do not wait for it.
-    run(command, clean, Some(Duration::from_millis(500)))
-}
-
-/// [`run_cleaned`] for a command that nothing outlives: all of its output is
-/// read, however long the cleaning takes.
-pub(super) fn run_to_end(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
-    run(command, clean, None)
-}
-
-fn run(command: &[OsString], clean: Clean, patience: Option<Duration>) -> anyhow::Result<u8> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::piped())
@@ -438,10 +427,7 @@ fn run(command: &[OsString], clean: Clean, patience: Option<Duration>) -> anyhow
     pipe(child.stderr.take().context("stderr")?, true, clean, done);
     let status = child.wait()?;
     for _ in 0..2 {
-        match patience {
-            Some(p) => drop(finished.recv_timeout(p)),
-            None => drop(finished.recv()),
-        }
+        let _ = finished.recv();
     }
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
 }
