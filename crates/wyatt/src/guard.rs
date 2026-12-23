@@ -2,6 +2,8 @@
 //! decision out. Nothing here reads a file, so each row of the table in
 //! docs/DESIGN.md can be tested on its own.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 use wyatt_core::{Overlay, Verdict};
 
@@ -38,6 +40,12 @@ pub struct Facts {
     pub reads_untrusted: Option<String>,
     /// The command is one the broker may run with credentials.
     pub brokered: bool,
+    /// The private files the shell command names.
+    pub private_files: Vec<PathBuf>,
+    /// The command or the written text holds a label of the project's vault.
+    pub holds_label: bool,
+    /// A private file in the input of a file tool.
+    pub private_path: Option<String>,
     /// The matching deny or approve rule from policy.yaml.
     pub extra: Option<Overlay>,
 }
@@ -51,6 +59,9 @@ pub enum Run {
     /// With the project's env files, without network. Holds the command.
     Secrets(String),
     Brokered,
+    /// Without network, with these private files readable and its output
+    /// labelled.
+    Private(Vec<PathBuf>),
 }
 
 #[derive(Debug)]
@@ -137,6 +148,13 @@ fn bash(command: &str, session: &Session, facts: &Facts) -> Decision {
     }
     let secret = session.has(SECRET);
     let download = downloader(command).map(|p| (UNTRUSTED, format!("ran `{p}`, which downloads content")));
+    let private = !facts.private_files.is_empty() || facts.holds_label;
+    if private && (facts.brokered || secrets_command(command).is_some()) {
+        return deny(
+            "this command uses private files or labels, so it runs without network and without env files or \
+             credentials. Run that part as a command of its own, without private names or labels.",
+        );
+    }
     if let Some(inner) = secrets_command(command) {
         if session.has(UNTRUSTED) || download.is_some() {
             return deny(
@@ -153,7 +171,11 @@ fn bash(command: &str, session: &Session, facts: &Facts) -> Decision {
     if facts.brokered && secret {
         return deny("this session has seen a secret, so nothing may leave the machine. Ask the user to run this.");
     }
-    let run = if facts.brokered { Run::Brokered } else { Run::Sandbox };
+    let run = match (private, facts.brokered) {
+        (true, _) => Run::Private(facts.private_files.clone()),
+        (false, true) => Run::Brokered,
+        (false, false) => Run::Sandbox,
+    };
     let mut labels: Vec<_> = download.into_iter().collect();
     if let Some(path) = &facts.reads_untrusted {
         labels.push((UNTRUSTED, format!("read {path}, which is labelled untrusted")));
@@ -191,6 +213,18 @@ fn built_in(kind: &Kind, input: &Value, session: &Session, config: &Config, fact
         return deny(format!(
             "{path} controls the agent, the shell or Wyatt, so you may not change it. Ask the user to do it."
         ));
+    }
+    if let Some(path) = &facts.private_path {
+        return deny(format!(
+            "{path} is private: its values are hidden from you. Use a shell command that names the file; it shows \
+             labels in place of the values."
+        ));
+    }
+    if *kind == Kind::Write && facts.holds_label {
+        return deny(
+            "the text holds a label such as [[NAME_1]], which only a shell command turns into its value. Write the \
+             file with a shell command instead.",
+        );
     }
     let mut labels = Vec::new();
     if let Some(path) = &facts.reads_untrusted {
