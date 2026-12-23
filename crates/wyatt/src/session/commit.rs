@@ -5,11 +5,11 @@
 //! nothing is ever reached through a symlink: each step goes through a handle
 //! on a directory that was opened without following one.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -94,14 +94,23 @@ struct Walk<'a> {
 
 /// Overlayfs marks a directory that replaces the one below instead of adding
 /// to it.
+#[cfg(target_os = "linux")]
 fn is_opaque(dir: &Path) -> io::Result<bool> {
-    let path = CString::new(dir.as_os_str().as_bytes())?;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     let mut value = [0u8; 1];
     // SAFETY: NUL-terminated strings and a buffer of the given length.
     let n = unsafe {
         libc::lgetxattr(path.as_ptr(), c"user.overlay.opaque".as_ptr(), value.as_mut_ptr().cast(), value.len())
     };
     Ok(n == 1 && value[0] == b'y')
+}
+
+/// Only Linux has overlays, and `wyatt exec` refuses the layers elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn is_opaque(_: &Path) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Lets the owner into what the command closed. Returns the mode it had.
