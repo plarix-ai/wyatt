@@ -1,12 +1,13 @@
 name: release
 
-# A tag builds and drafts the release. A pull request only builds, so that a
-# target that no longer compiles shows up before the tag.
+# A tag builds and drafts the release. A pull request that touches packaging
+# only builds. Source changes are left out: macOS runners are scarce, and ci.yml
+# already builds macOS and checks musl.
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml", "packaging/**", "crates/**", "Cargo.*"]
+    paths: [".github/workflows/release.yml", "packaging/**"]
 
 permissions:
   contents: read
