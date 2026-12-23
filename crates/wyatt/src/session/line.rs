@@ -305,7 +305,7 @@ fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// What a line of output becomes before anyone reads it. `None` leaves it as it
+/// What whole lines of output become before anyone reads them. `None` leaves it as it
 /// is, also when it is not text.
 pub type Clean = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
