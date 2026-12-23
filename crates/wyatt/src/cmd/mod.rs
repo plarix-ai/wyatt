@@ -1,4 +1,6 @@
+pub mod adapter;
 pub mod audit;
+pub mod codex;
 pub mod exec;
 pub mod hook;
 pub mod init;

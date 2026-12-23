@@ -87,6 +87,7 @@ fn without_the_hook_secrets_are_exposed() {
         keys,
         [
             "claude_sandbox",
+            "codex",
             "env",
             "exposed",
             "findings",

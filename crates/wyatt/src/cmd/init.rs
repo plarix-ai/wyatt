@@ -36,7 +36,7 @@ const NOT_COVERED: &str = "Not covered: a repository whose settings set \"disabl
 /// JSON that remembers the order of its keys, so a settings file reads the
 /// same after a change.
 #[derive(Debug, Clone, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Scalar(serde_json::Value),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -108,7 +108,7 @@ impl Json {
         Json::Scalar(s.into())
     }
 
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -136,12 +136,13 @@ impl Json {
     }
 }
 
-fn is_ours(hook: &Json) -> bool {
-    hook.get("command").and_then(Json::text).is_some_and(|c| c.ends_with(HOOK_ARGS) && c.contains("wyatt"))
+/// `args` is what ends the command of the hooks Wyatt installs for one agent.
+fn is_ours(hook: &Json, args: &str) -> bool {
+    hook.get("command").and_then(Json::text).is_some_and(|c| c.ends_with(args) && c.contains("wyatt"))
 }
 
 /// Takes Wyatt's hooks out, and whatever only held them.
-fn strip(settings: &mut Json) {
+pub(crate) fn strip(settings: &mut Json, args: &str) {
     let Json::Object(top) = settings else { return };
     let Some(at) = top.iter().position(|(k, _)| k == "hooks") else { return };
     let Json::Object(events) = &mut top[at].1 else { return };
@@ -153,7 +154,7 @@ fn strip(settings: &mut Json) {
             let Json::Object(fields) = group else { return true };
             let Some((_, Json::Array(hooks))) = fields.iter_mut().find(|(k, _)| k == "hooks") else { return true };
             let before = hooks.len();
-            hooks.retain(|h| !is_ours(h));
+            hooks.retain(|h| !is_ours(h, args));
             let ours_only = hooks.is_empty() && before > 0;
             emptied |= ours_only;
             removed |= before != hooks.len();
@@ -166,27 +167,29 @@ fn strip(settings: &mut Json) {
     }
 }
 
-fn add_hooks(settings: &mut Json, command: &str) -> anyhow::Result<()> {
-    let hook = Json::Object(vec![
-        ("type".into(), Json::str("command")),
-        ("command".into(), Json::str(command)),
-        ("timeout".into(), Json::Scalar(30.into())),
-        ("onFailure".into(), Json::str("block")),
-    ]);
-    let group = Json::Object(vec![("matcher".into(), Json::str("*")), ("hooks".into(), Json::Array(vec![hook]))]);
+/// `end_timeout` is the SessionEnd limit: Codex allows 3 seconds at most.
+pub(crate) fn add_hooks(settings: &mut Json, events: &[&str], command: &str, end_timeout: u64) -> anyhow::Result<()> {
     let hooks = settings.entry("hooks", Json::Object(Vec::new()))?;
-    for event in EVENTS {
+    for event in events {
+        let timeout = if *event == "SessionEnd" { end_timeout } else { 30 };
+        let hook = Json::Object(vec![
+            ("type".into(), Json::str("command")),
+            ("command".into(), Json::str(command)),
+            ("timeout".into(), Json::Scalar(timeout.into())),
+            ("onFailure".into(), Json::str("block")),
+        ]);
+        let group = Json::Object(vec![("matcher".into(), Json::str("*")), ("hooks".into(), Json::Array(vec![hook]))]);
         let Json::Array(groups) = hooks.entry(event, Json::Array(Vec::new()))? else {
             bail!("`hooks.{event}` in the settings is not a list");
         };
-        groups.push(group.clone());
+        groups.push(group);
     }
     Ok(())
 }
 
 /// Whether the file already holds exactly these hooks, wherever they sit.
-fn installed(settings: &Json, command: &str) -> bool {
-    EVENTS.iter().all(|event| {
+pub(crate) fn installed(settings: &Json, events: &[&str], command: &str) -> bool {
+    events.iter().all(|event| {
         let Some(Json::Array(groups)) = settings.get("hooks").and_then(|h| h.get(event)) else { return false };
         groups.iter().any(|g| {
             let Some(Json::Array(hooks)) = g.get("hooks") else { return false };
@@ -214,7 +217,7 @@ fn rivals(settings: &Json) -> Vec<String> {
             _ => None,
         })
         .flatten()
-        .filter(|h| !is_ours(h))
+        .filter(|h| !is_ours(h, HOOK_ARGS))
         .map(|h| h.get("command").or(h.get("url")).and_then(Json::text).unwrap_or("(not a command)").to_string())
         .collect()
 }
@@ -235,7 +238,7 @@ fn warn_about_rivals(settings: &Json) {
 }
 
 /// The text of the file and what it holds. A missing or empty file holds `{}`.
-fn read(path: &Path) -> anyhow::Result<(String, Json)> {
+pub(crate) fn read(path: &Path) -> anyhow::Result<(String, Json)> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -279,7 +282,7 @@ fn diff(old: &str, new: &str) -> String {
 
 /// Writes through a symlink, keeps a copy of what was there and keeps the
 /// file's mode. A managed file must be readable by the user who runs Claude.
-fn write(path: &Path, old: &str, new: &str, managed: bool) -> anyhow::Result<()> {
+pub(crate) fn write(path: &Path, old: &str, new: &str, managed: bool) -> anyhow::Result<()> {
     let target = paths::canonical(&std::path::absolute(path)?);
     let dir = target.parent().context("the settings path has no directory")?;
     fs::DirBuilder::new().recursive(true).mode(if managed { 0o755 } else { 0o700 }).create(dir)?;
@@ -310,17 +313,17 @@ fn settings_path(settings: Option<PathBuf>, managed: bool) -> PathBuf {
     })
 }
 
-fn root() -> bool {
+pub(crate) fn root() -> bool {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() == 0 }
 }
 
 /// Runs `wyatt exec` for real. Under sudo it runs as the person who will use
 /// it, because what root may do says nothing about them.
-fn prove_sandbox(exe: &Path) -> anyhow::Result<()> {
+pub(crate) fn prove_sandbox(exe: &Path) -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("wyatt-proof-{}-{}", std::process::id(), clock::now_ms()));
     let mut c = Command::new(exe);
-    c.arg("exec").arg("--state").arg(&dir).args(["--no-net", "--", "true"]);
+    c.arg("exec").arg("--state").arg(&dir).args(["--no-net", "--expose-secrets", "--", "true"]);
     let id = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
     if let (true, Some(uid), Some(gid)) = (root(), id("SUDO_UID"), id("SUDO_GID")) {
         c.uid(uid).gid(gid);
@@ -341,7 +344,7 @@ fn prove_sandbox(exe: &Path) -> anyhow::Result<()> {
 
 /// The managed file is run by everyone, so the agent must not be able to swap
 /// the program it names.
-fn check_managed_binary(exe: &Path) -> anyhow::Result<()> {
+pub(crate) fn check_managed_binary(exe: &Path) -> anyhow::Result<()> {
     let in_home = exe.starts_with("/home") || exe.starts_with(paths::canonical(&paths::home()));
     if in_home && fs::metadata(exe)?.uid() != 0 {
         bail!(
@@ -373,7 +376,14 @@ fn need_root(path: &Path, managed: bool, dry_run: bool, verb: &str) -> anyhow::R
 }
 
 /// Compares, shows or writes the change. Returns false if there is none.
-fn apply(path: &Path, old: &str, before: &Json, after: &Json, managed: bool, dry_run: bool) -> anyhow::Result<bool> {
+pub(crate) fn apply(
+    path: &Path,
+    old: &str,
+    before: &Json,
+    after: &Json,
+    managed: bool,
+    dry_run: bool,
+) -> anyhow::Result<bool> {
     if before == after {
         return Ok(false);
     }
@@ -399,9 +409,9 @@ pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyho
         prove_sandbox(&exe)?;
     }
     let mut after = before.clone();
-    if !installed(&after, &command) {
-        strip(&mut after);
-        add_hooks(&mut after, &command)?;
+    if !installed(&after, EVENTS, &command) {
+        strip(&mut after, HOOK_ARGS);
+        add_hooks(&mut after, EVENTS, &command, 30)?;
     }
     let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
     if !dry_run {
@@ -420,7 +430,7 @@ pub fn remove(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow
     need_root(&path, managed, dry_run, "uninstall")?;
     let (old, before) = read(&path)?;
     let mut after = before.clone();
-    strip(&mut after);
+    strip(&mut after, HOOK_ARGS);
     let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
     if !dry_run {
         let what = if changed { "Removed from" } else { "Wyatt was not in" };
