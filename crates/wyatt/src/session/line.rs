@@ -17,7 +17,7 @@ use anyhow::Context as _;
 use wyatt_core::dlp::{Dlp, Findings};
 
 use super::{Secrets, Turn, dlp};
-use crate::config::Config;
+use crate::config::{Config, IGNORE_FILES};
 use crate::guard::Run;
 use crate::state::SECRET;
 use crate::{agents, paths, sandbox, spec};
@@ -89,6 +89,7 @@ impl Turn {
             out.extend(agent.project_control.iter().map(|f| self.project.join(f)));
         }
         out.extend([".git/hooks", ".git/config"].map(|p| self.project.join(p)));
+        out.extend(IGNORE_FILES.map(|f| self.project.join(f)));
         // Always: the command that brings hostile text in could write it there
         // at once. The agent changes memory with Write and Edit, which label it.
         let (files, dirs) = self.project_memory()?;

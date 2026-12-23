@@ -199,6 +199,7 @@ impl Turn {
             p.expand(&mut hide)?;
         }
         hide.retain(|p| !config.show.iter().any(|s| s.covers(p)));
+        config.ignored.expand(&mut hide)?;
         hide.extend(config.private_files()?);
         hide.push(self.config_dir.clone());
         Ok(Secrets { hide: hide.iter().map(|p| paths::canonical(p)).collect() })
@@ -209,7 +210,7 @@ impl Turn {
         if environ || path.starts_with(&self.state_dir) || path.starts_with(&self.config_dir) {
             return true;
         }
-        if config.is_private(path) {
+        if config.ignored.covers(path) || config.is_private(path) {
             return true;
         }
         let named = secrets::classify(path, &self.home).is_some() || config.hide.iter().any(|h| h.covers(path));
@@ -237,7 +238,8 @@ impl Turn {
                 || (w[0] == ".git" && (w[1] == "hooks" || w[1] == "config"))
         });
         let project_file = agents::ALL.iter().flat_map(|a| a.project_control).any(|f| path.ends_with(f));
-        control_name || project_file || self.controls().iter().any(|c| path.starts_with(c))
+        let ignore_file = config::IGNORE_FILES.iter().any(|f| path == self.project.join(f));
+        control_name || project_file || ignore_file || self.controls().iter().any(|c| path.starts_with(c))
     }
 
     /// Every path a tool input names: as written, and as the tool would open it.

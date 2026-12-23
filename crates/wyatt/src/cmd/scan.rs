@@ -24,6 +24,8 @@ const INIT_FIX: &str = "wyatt init claude";
 /// MCP servers that only work on local data they keep themselves.
 const LOCAL_SERVERS: &[&str] = &["filesystem", "sequential-thinking", "sequentialthinking", "time", "memory"];
 const SHOWN_PER_KIND: usize = 3;
+/// Ignore files of other tools. They often list build output, so they are only named.
+const OTHER_IGNORE: &[&str] = &[".cursorignore", ".claudeignore", ".aiignore", ".geminiignore", ".codexignore"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -341,6 +343,17 @@ fn project_settings(p: &Places, files: &[(PathBuf, Value)], managed: bool, out: 
     hooks
 }
 
+fn other_ignore_files(p: &Places) -> Option<Finding> {
+    let there: Vec<&str> = OTHER_IGNORE.iter().copied().filter(|f| p.project.join(f).is_file()).collect();
+    let first = there.first()?;
+    if p.project.join(".agentignore").exists() {
+        return None;
+    }
+    let title = format!("Wyatt does not enforce {}", there.join(", "));
+    let fix = format!("To hide what one lists, check it and run: cp {first} .agentignore");
+    Some(Finding { severity: Severity::Low, title, fix })
+}
+
 fn report(p: &Places) -> anyhow::Result<Report> {
     let mut findings = Vec::new();
     let mut load = |path: PathBuf| {
@@ -416,6 +429,7 @@ fn report(p: &Places) -> anyhow::Result<Report> {
         let title = format!("The agent can rewrite files that load in later sessions ({})", memory.len());
         findings.push(Finding { severity: Severity::Medium, title, fix: INIT_FIX.into() });
     }
+    findings.extend(other_ignore_files(p));
     // Stable, so the order above decides among equals.
     findings.sort_by_key(|f| (f.severity, !f.title.contains("disableAllHooks")));
 
