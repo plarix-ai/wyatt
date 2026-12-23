@@ -124,6 +124,61 @@ fn a_very_long_line_is_fine() {
     }
 }
 
+const TABLE: &str = "id,name,iban,balance,born\n\
+    7,Marta Vexley,DE89370400440532013000,1840.50,1987-03-14\n\
+    8,Jürgen Müller,DE12500105170648489890,92.10,1990-11-02\n";
+
+fn run(command: &str, output: &str, form: Form) -> String {
+    let mut cells = Cells::default();
+    cells.read("c.csv", TABLE);
+    let mut vault = Vault::default();
+    let masker = Masker::new(&cells, &vault);
+    let mut seen = Seen::default();
+    seen.command(command);
+    output.lines().map(|l| masker.mask_output(&mut vault, l, form, &seen)).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn a_changed_value_stays_hidden() {
+    for leak in [
+        "yelxeV atraM",
+        "MARTA VEXLEY",
+        "mArTa vExLeY",
+        "TWFydGEgVmV4bGV5",
+        "4d617274612056",
+        "4d 61 72 74 61",
+        "Marta%20Vexley",
+        "Znegn Irkyrl",
+        "total1840",
+        "1840kg",
+        "m_a_r_t_a",
+        "Mar\u{200b}ta",
+        "Маrtа",
+        "1.840,50",
+        "1840,5",
+        "1.8405e3",
+        "14.03.1987",
+        "14/03/87",
+        "J\\u00fcrgen M\\u00fcller",
+        "Ma\x1b[31mrta",
+        "M\na\nr\nt\na",
+        "1\n8\n4\n0",
+    ] {
+        let out = run("python3 -c 'go()'", leak, Form::Table);
+        assert_eq!(words(&out), HashSet::new(), "{leak:?} gave {out:?}");
+    }
+}
+
+/// One character per line, with the whole alphabet in a comment of the command.
+#[test]
+fn an_alphabet_in_the_command_does_not_spell_a_value() {
+    let command = "fold -w1 c.csv # a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9";
+    for form in [Form::Table, Form::Text] {
+        let out = run(command, "v\ne\nx\nl\n1\n8", form);
+        assert_eq!(words(&out), HashSet::new(), "{out:?}");
+    }
+}
+
 #[test]
 fn a_name_is_found_in_any_case_and_alphabet() {
     let mut cells = Cells::default();
