@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cmd::codex;
-use crate::cmd::init::EVENTS;
+use crate::cmd::init::{EVENTS, PREFIX_VAR, is_our_prefix};
 use crate::{paths, sandbox, secrets, term};
 
 const MANAGED_FIX: &str = "wyatt init claude --managed";
@@ -202,8 +202,12 @@ fn hook(user: &(PathBuf, Value), managed: &[(PathBuf, Value)], user_off: bool, p
     let files = all.iter().filter(|(_, v)| has(v)).map(|(f, _)| short(f, &p.home)).collect::<Vec<_>>();
     let from_managed: Vec<_> = managed.iter().flat_map(|(_, v)| covered(v)).collect();
     let from_user = if user_off { Vec::new() } else { covered(&user.1) };
-    let missing: Vec<_> =
+    let mut missing: Vec<_> =
         EVENTS.iter().copied().filter(|e| !from_managed.contains(e) && !from_user.contains(e)).collect();
+    // Without it, another hook's rewrite of a command runs outside the sandbox.
+    if !all.iter().any(|(_, v)| v["env"][PREFIX_VAR].as_str().is_some_and(is_our_prefix)) {
+        missing.push(PREFIX_VAR);
+    }
     Hook {
         installed: !files.is_empty(),
         complete: missing.is_empty(),
@@ -556,7 +560,7 @@ mod tests {
     fn hooks() -> Value {
         let group = json!([{"matcher": "*", "hooks": [{"type": "command", "command": "wyatt hook claude-code"}]}]);
         let events: serde_json::Map<_, _> = EVENTS.iter().map(|e| (e.to_string(), group.clone())).collect();
-        json!({ "hooks": events })
+        json!({ "hooks": events, "env": { PREFIX_VAR: "wyatt --shell-line" } })
     }
 
     /// `/etc` cannot be written by a test, so the managed file is moved.
