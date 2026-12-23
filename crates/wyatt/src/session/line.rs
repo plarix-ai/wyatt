@@ -58,6 +58,9 @@ impl Turn {
         let temp = paths::canonical(&std::env::temp_dir());
         out.push(self.project.clone());
         out.push(temp.clone());
+        // macOS keeps a per-user TMPDIR, and programs still use /tmp.
+        #[cfg(target_os = "macos")]
+        out.push(PathBuf::from("/private/tmp"));
         out.extend(self.ctx.scratch.iter().cloned());
         // Never the home directory or anything that holds it or Wyatt's files.
         let keep = [&self.home, &self.state_dir, &self.config_dir];
