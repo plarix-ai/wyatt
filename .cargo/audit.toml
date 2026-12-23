@@ -1,0 +1,4 @@
+[advisories]
+# unsafe-libyaml is unmaintained and has no fixed release. It only parses the
+# user's own policy and config files, which the agent cannot write.
+ignore = ["RUSTSEC-2024-0449"]

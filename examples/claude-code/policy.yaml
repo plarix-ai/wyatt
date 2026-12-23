@@ -1,0 +1,26 @@
+# Extra rules on top of Wyatt's built-in guard. Copy to
+# ~/.config/wyatt/policy.yaml and check it with `wyatt check`.
+#
+# These rules read the command as text, so they catch an agent's honest
+# mistake, not one that hides the command in a variable or a script.
+version: 1
+
+rules:
+  - id: force-push
+    approve: Bash
+    when:
+      args.command:
+        regex: '\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*\s(--force|-[a-zA-Z]*f)'
+    reason: a force push can overwrite other people's commits
+
+  - id: recursive-delete
+    approve: Bash
+    when:
+      all:
+        - args.command: { regex: '\brm\b[^;&|\n]*\s(-[a-zA-Z]*[rR]|--recursive)' }
+        - args.command: { regex: '\brm\b[^;&|\n]*\s(-[a-zA-Z]*f|--force)' }
+    reason: rm -rf cannot be undone
+
+  - id: github-no-delete
+    deny: "mcp__github__delete_*"
+    reason: deletions on GitHub are done by people

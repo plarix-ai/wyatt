@@ -1,6 +1,6 @@
 //! Offline policy tools: check, eval, test and bench.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -9,9 +9,8 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wyatt_core::check::{self, Level};
-use wyatt_core::dlp::Findings;
-use wyatt_core::engine::{self, Decision, Request, Verdict};
-use wyatt_core::{Policy, RateState, Session};
+use wyatt_core::engine::{self, Overlay, Verdict};
+use wyatt_core::{Policy, overlay};
 
 use crate::clock;
 use crate::term::{bold, cyan, dim, green, pad, red, verdict, yellow};
@@ -34,13 +33,7 @@ pub fn lint(path: &Path, as_json: bool, strict: bool) -> anyhow::Result<bool> {
     let (diags, summary) = match &res {
         Ok(p) => {
             let d = check::lint(p);
-            let s = format!(
-                "{} agents, {} tools, {} rules, {} limits",
-                p.agents.len(),
-                p.tools.len(),
-                p.rules.len(),
-                p.limits.len()
-            );
+            let s = format!("{} rules", p.rules.len());
             (d.into_iter().map(|d| (d.level, d.at, d.msg)).collect::<Vec<_>>(), Some(s))
         }
         Err(errs) => (errs.0.iter().map(|e| (Level::Error, e.at.clone(), e.msg.clone())).collect(), None),
@@ -62,62 +55,29 @@ pub fn lint(path: &Path, as_json: bool, strict: bool) -> anyhow::Result<bool> {
         let tag = match level {
             Level::Error => red("error  "),
             Level::Warning => yellow("warning"),
-            Level::Note => cyan("note   "),
         };
         println!("  {tag}  {}  {msg}", pad(at, width));
     }
-    let notes = diags.len() - errors - warnings;
-    let line = format!("{errors} errors, {warnings} warnings, {notes} notes");
+    let line = format!("{errors} errors, {warnings} warnings");
     println!("{}", if ok { green(&line) } else { red(&line) });
     Ok(ok)
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prior {
-    #[serde(default)]
-    labels: BTreeSet<String>,
-    #[serde(default)]
-    calls: u64,
-    #[serde(default)]
-    tools: BTreeSet<String>,
-    /// Calls already counted against each `max_calls` limit, by limit id.
-    #[serde(default)]
-    limits: BTreeMap<String, u64>,
-    /// Labels the agent's other sessions already carry.
-    #[serde(default)]
-    history: BTreeSet<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Step {
-    tool: String,
-    #[serde(default)]
-    args: Value,
-    /// What the tool returned, so DLP can label the session.
-    #[serde(default)]
-    output: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
-    agent: String,
     tool: String,
     #[serde(default)]
     args: Value,
+    /// Labels the session already has.
     #[serde(default)]
-    session: Prior,
-    #[serde(default)]
-    before: Vec<Step>,
+    labels: BTreeSet<String>,
     /// RFC 3339 UTC time for `time.*` conditions.
     #[serde(default)]
     now: Option<String>,
+    /// `allow` means no rule matches.
     expect: Verdict,
-    #[serde(default)]
-    code: Option<String>,
     #[serde(default)]
     rule: Option<String>,
 }
@@ -130,7 +90,11 @@ struct Suite {
     tests: Vec<Case>,
 }
 
-fn verdict_str(v: Verdict) -> &'static str {
+fn verdict_str(found: Option<&Overlay>) -> &'static str {
+    name(found.map_or(Verdict::Allow, |o| o.verdict))
+}
+
+fn name(v: Verdict) -> &'static str {
     match v {
         Verdict::Allow => "allow",
         Verdict::Approve => "approve",
@@ -138,60 +102,30 @@ fn verdict_str(v: Verdict) -> &'static str {
     }
 }
 
-fn code_str(d: &Decision) -> String {
-    serde_json::to_value(d.code).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+fn time(now: Option<&str>) -> Result<u64, String> {
+    match now {
+        Some(t) => clock::parse_rfc3339(t).ok_or_else(|| format!("`{t}` is not an RFC 3339 UTC time")),
+        None => Ok(clock::now_ms()),
+    }
 }
 
 /// Runs one case; `Err` holds the reason it failed.
-fn run_case(p: &Policy, c: &Case) -> Result<Decision, String> {
-    let now = match &c.now {
-        Some(t) => clock::parse_rfc3339(t).ok_or_else(|| format!("`now: {t}` is not an RFC 3339 UTC time"))?,
-        None => clock::now_ms(),
-    };
-    if let Some(id) = c.session.limits.keys().find(|id| !p.limits.iter().any(|l| l.id == **id)) {
-        return Err(format!("session.limits names `{id}`, which is not a limit in the policy"));
-    }
-    let mut s = Session {
-        labels: c.session.labels.clone(),
-        calls: c.session.calls,
-        tools: c.session.tools.clone(),
-        limit_calls: c.session.limits.clone(),
-        history: c.session.history.clone(),
-    };
-    let mut rates = RateState::default();
-    for (i, step) in c.before.iter().enumerate() {
-        let d =
-            engine::decide(p, &Request { agent: &c.agent, tool: &step.tool, args: &step.args }, &s, &rates, now, false);
-        engine::record_attempt(&mut rates, p, &c.agent, &d, now);
-        if d.verdict == Verdict::Deny {
-            return Err(format!("before[{i}] ({}) was denied: {}", step.tool, d.reason));
-        }
-        s.record_success(&step.tool, &d.labels, &d.limits);
-        if let Some(out) = &step.output {
-            let mut out = out.clone();
-            let mut f = Findings::new();
-            p.dlp.redact_value(&mut out, &mut f);
-            if !f.is_empty() && p.label_secrets {
-                s.labels.insert("secret".into());
-            }
-        }
-    }
-    let d = engine::decide(p, &Request { agent: &c.agent, tool: &c.tool, args: &c.args }, &s, &rates, now, false);
+fn run_case(p: &Policy, c: &Case) -> Result<(), String> {
+    let found = overlay(p, &c.tool, &c.args, &c.labels, time(c.now.as_deref())?);
+    let got = found.as_ref().map_or(Verdict::Allow, |o| o.verdict);
+    let rule = found.as_ref().map(|o| &o.rule);
     let mut wrong = Vec::new();
-    if d.verdict != c.expect {
-        wrong.push(format!("expected {}, got {}", verdict_str(c.expect), verdict_str(d.verdict)));
+    if got != c.expect {
+        wrong.push(format!("expected {}, got {}", name(c.expect), name(got)));
     }
-    if let Some(code) = &c.code
-        && *code != code_str(&d)
-    {
-        wrong.push(format!("expected code {code}, got {}", code_str(&d)));
+    if c.rule.is_some() && c.rule.as_ref() != rule {
+        wrong.push(format!(
+            "expected rule {}, got {}",
+            c.rule.as_deref().unwrap_or("none"),
+            rule.map_or("none", |r| r)
+        ));
     }
-    if let Some(rule) = &c.rule
-        && Some(rule) != d.rule.as_ref()
-    {
-        wrong.push(format!("expected rule {rule}, got {}", d.rule.as_deref().unwrap_or("none")));
-    }
-    if wrong.is_empty() { Ok(d) } else { Err(format!("{} ({})", wrong.join("; "), d.reason)) }
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }
 
 pub fn test(policy: Option<&Path>, files: &[PathBuf], filter: Option<&str>) -> anyhow::Result<bool> {
@@ -212,7 +146,7 @@ pub fn test(policy: Option<&Path>, files: &[PathBuf], filter: Option<&str>) -> a
         );
         for c in suite.tests.iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))) {
             match run_case(&p, c) {
-                Ok(_) => {
+                Ok(()) => {
                     passed += 1;
                     println!("  {}  {}", green("ok  "), c.name);
                 }
@@ -230,63 +164,43 @@ pub fn test(policy: Option<&Path>, files: &[PathBuf], filter: Option<&str>) -> a
 
 pub struct EvalArgs<'a> {
     pub policy: &'a Path,
-    pub agent: &'a str,
     pub tool: &'a str,
     pub args: Value,
     pub labels: Vec<String>,
-    pub calls: u64,
     pub now: Option<String>,
     pub json: bool,
 }
 
 pub fn eval(e: EvalArgs) -> anyhow::Result<bool> {
     let p = load(e.policy)?;
-    let now = match &e.now {
-        Some(t) => clock::parse_rfc3339(t).with_context(|| format!("`{t}` is not an RFC 3339 UTC time"))?,
-        None => clock::now_ms(),
-    };
-    let s = Session { labels: e.labels.into_iter().collect(), calls: e.calls, ..Session::default() };
-    let d = engine::decide(
-        &p,
-        &Request { agent: e.agent, tool: e.tool, args: &e.args },
-        &s,
-        &RateState::default(),
-        now,
-        true,
-    );
+    let now = time(e.now.as_deref()).map_err(anyhow::Error::msg)?;
+    let labels = e.labels.into_iter().collect();
+    let (found, trace) = engine::explain(&p, e.tool, &e.args, &labels, now);
+    let ok = found.as_ref().is_none_or(|o| o.verdict != Verdict::Deny);
     if e.json {
-        println!("{}", serde_json::to_string_pretty(&d)?);
-        return Ok(d.verdict != Verdict::Deny);
+        println!("{}", serde_json::to_string_pretty(&json!({ "overlay": found, "rules": trace }))?);
+        return Ok(ok);
     }
-    println!("{}  {}  {}", bold(&verdict(verdict_str(d.verdict))), dim(&code_str(&d)), d.reason);
-    if !d.args.is_null() {
-        println!("{}  {}", dim("args"), serde_json::to_string(&d.args)?);
+    let reason = found.as_ref().map_or("no rule matches; the built-in guard decides alone", |o| &o.reason);
+    println!("{}  {reason}", bold(&verdict(verdict_str(found.as_ref()))));
+    let w = trace.iter().map(|t| t.rule.len()).max().unwrap_or(0);
+    for t in &trace {
+        let state = if t.matched { bold("match") } else { dim("skip ") };
+        println!("  {}  {}  {state}  {}", cyan(&pad(&t.rule, w)), pad(t.effect, 7), dim(&t.note));
     }
-    if !d.labels.is_empty() {
-        println!("{}  adds labels {}", dim("then"), d.labels.iter().cloned().collect::<Vec<_>>().join(", "));
-    }
-    if !d.trace.is_empty() {
-        let w = d.trace.iter().map(|t| t.rule.len()).max().unwrap_or(0);
-        println!("{}", dim("rules"));
-        for t in &d.trace {
-            let state = if t.matched { bold("match") } else { dim("skip ") };
-            println!("  {}  {}  {state}  {}", pad(&t.rule, w), pad(t.effect, 7), dim(&t.note));
-        }
-    }
-    Ok(d.verdict != Verdict::Deny)
+    Ok(ok)
 }
 
-pub fn bench(policy: &Path, agent: &str, tool: &str, args: Value, n: usize) -> anyhow::Result<()> {
+pub fn bench(policy: &Path, tool: &str, args: Value, n: usize) -> anyhow::Result<()> {
     let p = load(policy)?;
-    let s = Session::default();
-    let rates = RateState::default();
+    let labels = BTreeSet::new();
     let now = clock::now_ms();
-    let first = engine::decide(&p, &Request { agent, tool, args: &args }, &s, &rates, now, false);
+    let first = overlay(&p, tool, &args, &labels, now);
     let mut times = Vec::with_capacity(n);
     let started = Instant::now();
     for _ in 0..n {
         let t = Instant::now();
-        let d = engine::decide(&p, &Request { agent, tool, args: &args }, &s, &rates, now, false);
+        let d = overlay(&p, tool, &args, &labels, now);
         times.push(t.elapsed().as_nanos() as u64);
         std::hint::black_box(d);
     }
@@ -295,8 +209,8 @@ pub fn bench(policy: &Path, agent: &str, tool: &str, args: Value, n: usize) -> a
     let q = |f: f64| times[((n as f64 * f) as usize).min(n - 1)];
     let us = |ns: u64| format!("{:.1} µs", ns as f64 / 1000.0);
     println!(
-        "{n} decisions of `{tool}` for `{agent}` ({}) in {:.0} ms",
-        verdict(verdict_str(first.verdict)),
+        "{n} matches of `{tool}` ({}) in {:.0} ms",
+        verdict(verdict_str(first.as_ref())),
         total.as_secs_f64() * 1000.0
     );
     println!(
@@ -307,7 +221,7 @@ pub fn bench(policy: &Path, agent: &str, tool: &str, args: Value, n: usize) -> a
         us(q(0.999)),
         us(times[n - 1])
     );
-    println!("{}", dim("engine only: no socket, audit write or tool run"));
+    println!("{}", dim("rules only: no process start, audit write or built-in guard"));
     Ok(())
 }
 
@@ -315,73 +229,29 @@ pub fn bench(policy: &Path, agent: &str, tool: &str, args: Value, n: usize) -> a
 mod tests {
     use super::*;
 
-    const POLICY: &str = "
-version: 1
-agents: { ops: { uid: 1000 } }
-tools:
-  read: { driver: fs.read, root: /srv }
-  post: { driver: http, method: post, hosts: [api.example.com] }
+    #[test]
+    fn a_case_can_give_labels_time_and_expect_nothing() {
+        let p = Policy::from_yaml(
+            "version: 1
 rules:
-  - { id: read, allow: read, agents: ops }
-  - { id: post, allow: post, agents: ops }
-  - { id: no-exfil, deny: post, when: { session.labels: { contains: secret } } }
-  - { id: night, deny: read, when: { time.hour: { lt: 6 } } }
-";
-
-    fn case(yaml: &str) -> Case {
-        serde_yaml_ng::from_str(yaml).unwrap()
-    }
-
-    #[test]
-    fn before_steps_and_outputs_carry_labels() {
-        let p = Policy::from_yaml(POLICY).unwrap();
-        let c = case(
-            "{ name: x, agent: ops, tool: post, args: { url: 'https://api.example.com/' }, expect: deny, rule: no-exfil,
-               now: '2026-11-23T12:00:00Z',
-               before: [{ tool: read, args: { path: /srv/.env }, output: { content: 'AWS_SECRET_ACCESS_KEY=abcdefghijklmnopqrstuvwxyz0123456789ABCD' } }] }",
-        );
-        run_case(&p, &c).unwrap();
-        let c = case("{ name: y, agent: ops, tool: post, args: { url: 'https://api.example.com/' }, expect: allow }");
-        run_case(&p, &c).unwrap();
-    }
-
-    #[test]
-    fn time_and_mismatch_reporting() {
-        let p = Policy::from_yaml(POLICY).unwrap();
-        let c = case(
-            "{ name: n, agent: ops, tool: read, args: { path: /srv/a }, now: '2026-11-23T03:00:00Z', expect: allow }",
-        );
-        let err = run_case(&p, &c).unwrap_err();
-        assert!(err.starts_with("expected allow, got deny"), "{err}");
-    }
-
-    #[test]
-    fn cases_can_start_a_limit_part_way_through() {
-        let p = Policy::from_yaml(&format!("{POLICY}limits:\n  - {{ id: budget, max_calls: 5 }}\n")).unwrap();
-        let at = "now: '2026-11-23T12:00:00Z'";
-        let c = case(&format!(
-            "{{ name: a, agent: ops, tool: read, args: {{ path: /srv/a }}, {at}, session: {{ limits: {{ budget: 5 }} }}, expect: deny, code: call_limit }}"
-        ));
-        run_case(&p, &c).unwrap();
-        let c = case(&format!(
-            "{{ name: b, agent: ops, tool: read, args: {{ path: /srv/a }}, {at}, session: {{ limits: {{ budget: 4 }} }}, expect: allow }}"
-        ));
-        run_case(&p, &c).unwrap();
-        let c = case(&format!(
-            "{{ name: c, agent: ops, tool: read, args: {{ path: /srv/a }}, {at}, session: {{ limits: {{ budgte: 1 }} }}, expect: allow }}"
-        ));
-        assert!(run_case(&p, &c).unwrap_err().contains("`budgte`"));
-    }
-
-    #[test]
-    fn cases_can_give_the_agent_a_history() {
-        let p = Policy::from_yaml(&format!(
-            "{POLICY}  - {{ id: no-exfil-any, deny: post, when: {{ history.labels: {{ contains: secret }} }} }}\n"
-        ))
+  - { id: no-exfil, deny: WebFetch, when: { session.labels: { contains: secret } } }
+  - { id: night, approve: Bash, when: { time.hour: { lt: 6 } } }
+",
+        )
         .unwrap();
-        let c = case(
-            "{ name: a, agent: ops, tool: post, args: { url: 'https://api.example.com/x' }, session: { history: [secret] }, expect: deny, rule: no-exfil-any }",
-        );
-        run_case(&p, &c).unwrap();
+        let case = |y: &str| run_case(&p, &serde_yaml_ng::from_str(y).unwrap());
+        case("{ name: a, tool: WebFetch, labels: [secret], expect: deny, rule: no-exfil }").unwrap();
+        case("{ name: b, tool: WebFetch, expect: allow }").unwrap();
+        case("{ name: c, tool: Bash, now: '2026-11-23T03:00:00Z', expect: approve }").unwrap();
+        let err =
+            case("{ name: d, tool: Bash, now: '2026-11-23T12:00:00Z', expect: approve, rule: night }").unwrap_err();
+        assert_eq!(err, "expected approve, got allow; expected rule night, got none");
+    }
+
+    #[test]
+    fn the_shipped_example_passes_its_own_tests() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/claude-code");
+        assert!(test(None, &[dir.join("tests.yaml")], None).unwrap());
+        assert!(lint(&dir.join("policy.yaml"), false, true).unwrap());
     }
 }
