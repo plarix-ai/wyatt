@@ -30,9 +30,9 @@ Already have `.cursorignore`, `.claudeignore`, `.aiignore`, `.geminiignore` or `
 ## How it works
 
 1. **Hidden by default.** The sandbox hides private files from every command. Read, Edit, Write and Search on them are refused, with a message to use a shell command.
-2. **Opened for one command.** A shell command whose text names a private file, or holds a label, can read the files it names. It has no network. A glob or a folder name does not count; a comment does (`# clients.csv`).
+2. **Opened for one command.** A shell command whose text names a private file, or holds a label, can read the files it names. It has no network, and nothing it writes shows in the project until it has ended; if it is killed, the project stays as it was. A glob or a folder name does not count; a comment does (`# clients.csv`).
 3. **Output is labeled.** The model gets the output with labels in place of the values.
-4. **Files get the real values.** When the command ends, labels in the files it changed are filled in, and those files become private. A file the model wrote in the command itself, with no label in it, stays public. Commands of the session that still have the network are stopped if a new private file appeared.
+4. **Files get the real values.** When the command ends, labels in the files it changed are filled in (scripts and unknown file types take only plain values), and those files become private. A file the model wrote in the command itself, with no label in it, stays public. Commands of the session that still have the network are stopped if a new private file appeared.
 5. **You see the real answer.** The screen shows the values. The model and the transcript keep the labels.
 
 If you type a known value in a prompt, such as a full name or an email address, Wyatt blocks the prompt and gives you the labeled version to send instead.
@@ -60,6 +60,7 @@ Of a table Wyatt cannot read, such as `.xlsx`, nothing is known, so every word o
 | Column names | A column called `hiv_status` is shown to the model by that name |
 | One bit at a time through exit codes | `grep -q Smith clients.csv` fails or succeeds, and the model learns whether Smith is a client |
 | Spacing or choice between words the model wrote | A command prints "high" if a balance is over 1000 and "low" if not. Both words are the model's own, so they are not labeled |
+| Values written as punctuation | A command turns every letter of a name into a punctuation mark, which is never labeled. It takes a model that wants to leak |
 | Encodings outside private commands | A script of yours once saved a name as base64 in an ordinary file. `cat` of that file shows the base64, and it is not labeled |
 
 So this keeps values out of normal work. It does not stop a model that sets out to get them one bit at a time.
