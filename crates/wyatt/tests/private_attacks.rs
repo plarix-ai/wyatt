@@ -463,3 +463,41 @@ fn a_second_hook_that_replaces_the_command_still_gives_labels() {
     hidden(&out);
     assert!(out.contains("[[NAME_"), "{out}");
 }
+
+/// Wyatt writes the git attributes file outside the sandbox, in a directory the
+/// command can write to. A link planted under any name it might use must not
+/// carry the write out.
+#[test]
+fn links_planted_in_git_do_not_make_wyatt_overwrite_a_file() {
+    let w = World::new("gitlinks");
+    repo(&w);
+    let victim = w.path("home/victim");
+    let plant = |w: &World| {
+        w.write("home/victim", "mine\n");
+        for pid in 1..4000 {
+            let name = format!("home/proj/.git/wyatt-attributes.{pid}");
+            let _ = fs::remove_file(w.path(&name));
+            std::os::unix::fs::symlink(&victim, w.path(&name)).unwrap();
+        }
+        let _ = fs::remove_file(w.path("home/proj/.git/wyatt-attributes"));
+        std::os::unix::fs::symlink(&victim, w.path("home/proj/.git/wyatt-attributes")).unwrap();
+    };
+    plant(&w);
+    // Control: a plain write through the planted link reaches the file.
+    control(&w, "echo changed > .git/wyatt-attributes");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "changed\n");
+
+    plant(&w);
+    let out = w.out("git diff -U9 | rev");
+    assert!(!out.contains("yelxeV"), "{out}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert!(!fs::read_to_string(w.path("home/proj/.git/wyatt-attributes")).unwrap().is_empty());
+
+    // A `.git` that is a link is not written through either.
+    let elsewhere = w.path("home/elsewhere");
+    fs::rename(w.path("home/proj/.git"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.path("home/proj/.git")).unwrap();
+    fs::remove_file(elsewhere.join("wyatt-attributes")).unwrap();
+    w.out("true");
+    assert!(!elsewhere.join("wyatt-attributes").exists());
+}

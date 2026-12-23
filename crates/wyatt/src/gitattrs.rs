@@ -5,22 +5,31 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::paths;
 
 const KEY: &str = "core.attributesFile";
+const NAME: &str = "wyatt-attributes";
 
 /// The attributes file for the git repository the current directory is in, if
 /// something in `hide` is in it. Adds it to `protect` and returns the entries
 /// to add to the command's `GIT_CONFIG_COUNT` variables.
 pub fn prepare(hide: &[PathBuf], protect: &mut Vec<PathBuf>) -> io::Result<Vec<(OsString, OsString)>> {
+    // `put` needs /proc to write through a handle.
+    if !cfg!(target_os = "linux") {
+        return Ok(Vec::new());
+    }
     let here = std::env::current_dir()?;
-    let Some(top) = here.ancestors().find(|a| a.join(".git").is_dir()) else { return Ok(Vec::new()) };
+    // A link is not a repository: the command may have made it.
+    let is_repo = |a: &&Path| fs::symlink_metadata(a.join(".git")).is_ok_and(|m| m.is_dir());
+    let Some(top) = here.ancestors().find(is_repo) else { return Ok(Vec::new()) };
     let top = fs::canonicalize(top)?;
     let mut lines = String::new();
     for path in hide {
@@ -41,12 +50,8 @@ pub fn prepare(hide: &[PathBuf], protect: &mut Vec<PathBuf>) -> io::Result<Vec<(
         text.push('\n');
     }
     text.push_str(&lines);
-    let file = top.join(".git/wyatt-attributes");
-    if fs::read_to_string(&file).ok().as_deref() != Some(&text) {
-        let new = top.join(format!(".git/wyatt-attributes.{}", std::process::id()));
-        fs::write(&new, &text)?;
-        fs::rename(&new, &file)?;
-    }
+    let file = top.join(".git").join(NAME);
+    put(&top.join(".git"), &text)?;
     protect.push(file.clone());
     let n = entries.len();
     Ok(vec![
@@ -54,6 +59,33 @@ pub fn prepare(hide: &[PathBuf], protect: &mut Vec<PathBuf>) -> io::Result<Vec<(
         (format!("GIT_CONFIG_KEY_{n}").into(), KEY.into()),
         (format!("GIT_CONFIG_VALUE_{n}").into(), file.into()),
     ])
+}
+
+/// Writes the attributes file in `git_dir`. A command can write there, so the
+/// directory is opened without following a link and everything goes through that
+/// handle, and the file is made new and moved into place: a link planted under
+/// its name or the name of the new file is replaced or refused, never written through.
+fn put(git_dir: &Path, text: &str) -> io::Result<()> {
+    let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(git_dir)?;
+    let at = |name: &str| PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()));
+    let old = at(NAME);
+    let same =
+        fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) && fs::read_to_string(&old).is_ok_and(|t| t == text);
+    if same {
+        return Ok(());
+    }
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let new = at(&format!("{NAME}.{}", hex::encode(random)));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&new)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    written.and_then(|()| fs::rename(&new, &old)).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
 }
 
 /// The `GIT_CONFIG_COUNT` entries the command was started with, and the file
