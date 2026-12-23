@@ -186,7 +186,7 @@ enum AuditCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print one record and every record that refers to it.
+    /// Print one record in full.
     Show { seq: u64 },
 }
 
