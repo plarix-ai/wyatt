@@ -5,6 +5,9 @@
 //! whose key names a secret. Where a detector has a capture group, only the
 //! group is replaced, so `password: hunter2` becomes `password: [REDACTED:...]`
 //! and the model still sees which field was there.
+//!
+//! Values the caller already knows are secret (from an env file) are matched
+//! exactly, also base64, hex, URL-encoded and reversed. See `with_values`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -25,6 +28,38 @@ struct Detector {
 #[derive(Debug, Clone, Default)]
 pub struct Dlp {
     detectors: Vec<Detector>,
+    /// Longest first, so a whole encoding goes before a part of it.
+    values: Vec<Known>,
+}
+
+/// One written form of a secret value.
+#[derive(Debug, Clone)]
+struct Known {
+    text: String,
+    /// High-confidence detectors the value itself matches, so that a provider
+    /// token keeps its name when it is also a known value.
+    also: Vec<String>,
+}
+
+const ENV_VALUE: &str = "env_value";
+/// Shorter values are too often ordinary text.
+const MIN_VALUE: usize = 6;
+
+/// True for detectors that are all but never wrong: fixed-format provider
+/// tokens and private keys.
+pub fn is_high_confidence(name: &str) -> bool {
+    matches!(
+        name,
+        "private_key"
+            | "aws_access_key"
+            | "github_token"
+            | "gitlab_token"
+            | "slack_token"
+            | "anthropic_key"
+            | "openai_key"
+            | "stripe_key"
+            | "google_api_key"
+    )
 }
 
 pub type Findings = BTreeMap<String, usize>;
@@ -105,15 +140,38 @@ impl Dlp {
             let group = usize::from(re.captures_len() > 1);
             detectors.push(Detector { name: name.clone(), re, group, luhn: false });
         }
-        Ok(Dlp { detectors })
+        Ok(Dlp { detectors, values: Vec::new() })
     }
 
     pub fn is_empty(&self) -> bool {
         self.detectors.is_empty()
     }
 
+    /// Also redacts these exact values, as `env_value`.
+    pub fn with_values(mut self, values: Vec<String>) -> Dlp {
+        for v in values.iter().filter(|v| v.chars().count() >= MIN_VALUE) {
+            let mut hits = Findings::new();
+            self.redact_str(v, &mut hits);
+            let also: Vec<String> = hits.into_keys().filter(|n| is_high_confidence(n)).collect();
+            self.values.extend(forms(v).into_iter().map(|text| Known { text, also: also.clone() }));
+        }
+        self.values.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then_with(|| a.text.cmp(&b.text)));
+        self.values.dedup_by(|a, b| a.text == b.text);
+        self
+    }
+
     pub fn redact_str<'a>(&self, input: &'a str, found: &mut Findings) -> Cow<'a, str> {
         let mut text = Cow::Borrowed(input);
+        // Before the detectors: one of them could cut a known value in half.
+        for k in &self.values {
+            let hits = text.matches(k.text.as_str()).count();
+            if hits > 0 {
+                text = Cow::Owned(text.replace(k.text.as_str(), "[REDACTED:env_value]"));
+                for name in std::iter::once(ENV_VALUE).chain(k.also.iter().map(String::as_str)) {
+                    *found.entry(name.to_string()).or_default() += hits;
+                }
+            }
+        }
         for d in &self.detectors {
             let mut out = String::new();
             let mut last = 0;
@@ -158,6 +216,51 @@ impl Dlp {
             _ => {}
         }
     }
+}
+
+fn base64(data: &[u8], last_two: &[u8; 2]) -> String {
+    let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            let six = (n >> (18 - 6 * i)) as usize & 63;
+            out.push(char::from(if six < 62 { abc[six] } else { last_two[six - 62] }));
+        }
+    }
+    out
+}
+
+fn percent(v: &str, space: &str, upper: bool) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(b).to_string(),
+            b' ' => space.to_string(),
+            b if upper => format!("%{b:02X}"),
+            b => format!("%{b:02x}"),
+        })
+        .collect()
+}
+
+/// Every form of a value that is searched for.
+fn forms(v: &str) -> Vec<String> {
+    let mut out = vec![v.to_string(), v.chars().rev().collect(), hex::encode(v), hex::encode_upper(v)];
+    for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+        out.push(percent(v, space, upper));
+    }
+    for abc in [b"+/", b"-_"] {
+        let whole = base64(v.as_bytes(), abc);
+        let pad = "=".repeat((4 - whole.len() % 4) % 4);
+        out.push(whole + &pad);
+        // Inside a longer encoding the value starts at any of three offsets.
+        // Keep the characters that depend on the value alone.
+        for offset in 0..3 {
+            let data = [&[0u8; 2][..offset], v.as_bytes()].concat();
+            let (from, to) = ((offset * 8).div_ceil(6), data.len() * 8 / 6);
+            out.push(base64(&data, abc)[from..to].to_string());
+        }
+    }
+    out
 }
 
 /// `os.environ["X"]` and `read_password()` name a secret, they are not one.
@@ -280,6 +383,54 @@ mod tests {
         }
         for fine in ["password = os.environ[\"X\"]", "max_tokens: 4096", "PWD=/home/user/project"] {
             assert_eq!(red(fine).0, fine);
+        }
+    }
+
+    #[test]
+    fn known_values_in_every_form() {
+        // Fake, with characters that URL and base64 encodings change.
+        let value = "Zq7 pa/ss+w?rd&9~x>";
+        let d = all().with_values(vec![value.to_string(), "short".to_string()]);
+        let b64 = |s: &str| base64(s.as_bytes(), b"+/");
+        let forms = [
+            value.to_string(),
+            value.chars().rev().collect(),
+            hex::encode(value),
+            hex::encode_upper(value),
+            percent(value, "%20", true),
+            percent(value, "+", false),
+            b64(value),
+            b64(&format!("{value}\n")),
+            b64(&format!("K={value}\n")),
+            b64(&format!("KE={value}")),
+            base64(value.as_bytes(), b"-_"),
+        ];
+        for form in forms {
+            let mut f = Findings::new();
+            let out = d.redact_str(&format!("a {form} z"), &mut f).into_owned();
+            assert!(out.contains("[REDACTED:env_value]"), "{form} -> {out}");
+            assert_eq!(f["env_value"], 1, "{form}");
+            assert!(out.len() < "a [REDACTED:env_value] z".len() + 8, "{form} -> {out}");
+        }
+        assert_eq!(d.redact_str("short", &mut Findings::new()), "short");
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b"foobar", b"+/"), "Zm9vYmFy");
+        assert_eq!(base64(b"fo", b"+/"), "Zm8");
+        assert_eq!(base64(&[0xfb, 0xff], b"+/"), "+/8");
+    }
+
+    #[test]
+    fn a_known_token_keeps_its_high_confidence_name() {
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let mut f = Findings::new();
+        let d = all().with_values(vec![token.clone()]);
+        assert_eq!(d.redact_str(&token, &mut f), "[REDACTED:env_value]");
+        assert!(f.keys().any(|n| is_high_confidence(n)), "{f:?}");
+        for low in ["env_value", "secret_assignment", "card_number", "jwt", "connection_string", "bearer_token"] {
+            assert!(!is_high_confidence(low));
         }
     }
 }
