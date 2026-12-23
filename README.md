@@ -65,7 +65,7 @@ What does change:
 - `git push` and `gh pr create` use your login, which the agent never sees, when run as one simple command.
 - Tests and dev servers that need `.env` run as `wyatt-secrets <command>`: no network, values masked in the output, and every file they write is thrown away.
 
-Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), hook before and after plus sandbox: 21 ms in a near empty project, 107 ms with 5000 files.
+Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), hook before and after plus sandbox: 27 ms in an empty project, 29 ms with 5000 files.
 
 ## How it works
 
