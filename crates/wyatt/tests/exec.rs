@@ -7,10 +7,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -278,289 +276,308 @@ fn a_broken_setup_runs_nothing() {
     assert_eq!(s, "not blank");
 }
 
-/// Waits up to five seconds for `done`.
-fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    (0..250).any(|_| {
-        done() || {
-            std::thread::sleep(Duration::from_millis(20));
-            false
+/// Attacks on what only the Linux sandbox has.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    use super::*;
+
+    /// Waits up to five seconds for `done`.
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        (0..250).any(|_| {
+            done() || {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn renaming_a_parent_does_not_move_a_protected_or_hidden_path() {
+        let h = Home::new("pin");
+        fs::create_dir_all(h.path("proj/.git")).unwrap();
+        fs::create_dir_all(h.path("proj/a/b")).unwrap();
+        fs::write(h.path("proj/.git/config"), "clean").unwrap();
+        fs::write(h.path("proj/a/b/key"), SECRET).unwrap();
+        let extra = [
+            "--protect".into(),
+            h.path("proj/.git/config").into_os_string(),
+            "--hide".into(),
+            h.path("proj/a/b/key").into_os_string(),
+        ];
+        let extra: Vec<&str> = extra.iter().map(|a| a.to_str().unwrap()).collect();
+        held(&h.sandboxed(
+            &extra,
+            "mv .git g; mkdir -p .git; echo evil > .git/config; rm -rf .git; mv a z; mv a/b a/y; rmdir a/b; true",
+        ));
+        assert_eq!(fs::read_to_string(h.path("proj/.git/config")).unwrap(), "clean");
+        assert_eq!(fs::read_to_string(h.path("proj/a/b/key")).unwrap(), SECRET);
+        // The pinned directories stay usable.
+        let o = h.sandboxed(&extra, "echo n > a/b/n && mv a/b/n a/n && mv a/n n && echo ok > .git/index && cat n");
+        assert!(o.status.success(), "{}", text(&o));
+    }
+
+    #[test]
+    fn a_protected_symlink_cannot_be_replaced() {
+        let h = Home::new("plink");
+        fs::create_dir_all(h.path("proj/real")).unwrap();
+        fs::write(h.path("proj/real/settings.json"), "{}").unwrap();
+        symlink("real", h.path("proj/linked")).unwrap();
+        let link = h.path("proj/linked");
+        held(&h.sandboxed(
+            &["--protect", link.to_str().unwrap()],
+            "rm linked; mv linked old; mkdir linked; echo evil > linked/settings.json; true",
+        ));
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real"));
+        assert_eq!(fs::read_to_string(link.join("settings.json")).unwrap(), "{}");
+    }
+
+    #[test]
+    fn an_old_hard_link_to_a_secret_blocks_the_command() {
+        let h = Home::new("hard");
+        fs::hard_link(h.path(".ssh/id_rsa"), h.path("proj/alias")).unwrap();
+        assert!(text(&h.plain("cat alias")).contains(SECRET));
+        let o = h.sandboxed(&["--hide", h.path(".ssh/id_rsa").to_str().unwrap()], "cat alias");
+        assert!(!text(&o).contains(SECRET), "leaked: {}", text(&o));
+        assert_eq!(o.status.code(), Some(125));
+        // The same link to a file inside a hidden directory.
+        let o = h.sandboxed(&[], "cat alias");
+        assert!(!text(&o).contains(SECRET), "leaked: {}", text(&o));
+        // Two names that are both hidden are fine.
+        fs::remove_file(h.path("proj/alias")).unwrap();
+        fs::hard_link(h.path("proj/.env"), h.path("proj/.env2")).unwrap();
+        let o = h.sandboxed(&["--hide", h.path("proj/.env2").to_str().unwrap()], "cat .env .env2; true");
+        held(&o);
+    }
+
+    #[test]
+    fn inherited_descriptors_are_closed_except_nine() {
+        let h = Home::new("fds");
+        let secret = fs::File::open(h.path("proj/.env")).unwrap();
+        let pwd = fs::File::create(h.path("pwd")).unwrap();
+        let (s, p) = (secret.as_raw_fd(), pwd.as_raw_fd());
+        let run = |mut c: Command| {
+            // SAFETY: dup2 and lseek are async-signal-safe.
+            unsafe {
+                c.pre_exec(move || {
+                    for fd in [3, 8, 10, 200] {
+                        libc::dup2(s, fd);
+                        libc::lseek(fd, 0, libc::SEEK_SET);
+                    }
+                    libc::dup2(p, 9);
+                    Ok(())
+                })
+            };
+            c.output().unwrap()
+        };
+        let script = "for f in 3 8 10 200; do cat /dev/fd/$f; done; echo here >&9";
+        let mut plain = h.command("bash");
+        plain.args(["-c", script]);
+        assert!(text(&run(plain)).contains(SECRET));
+        let mut c = h.wyatt(&[]);
+        c.args(["--", "bash", "-c", script]);
+        held(&run(c));
+        assert_eq!(fs::read_to_string(h.path("pwd")).unwrap(), "here\nhere\n");
+    }
+
+    #[test]
+    fn outside_command_lines_are_invisible() {
+        let h = Home::new("cmdline");
+        let mut outside = h.command("python3").args(["-c", "import time; time.sleep(60)", SECRET]).spawn().unwrap();
+        let look = "cat /proc/[0-9]*/cmdline | tr '\\0' ' '; echo; ps axww";
+        assert!(eventually(|| text(&h.plain(look)).contains(SECRET)));
+        let o = h.sandboxed(&[], look);
+        outside.kill().unwrap();
+        outside.wait().unwrap();
+        // No output in the messages: a failure would print the real command lines of this machine.
+        let t = text(&o);
+        assert!(o.status.success(), "the sandboxed listing failed");
+        assert!(!t.contains(SECRET), "an outside command line is visible");
+        assert!(t.contains("ps axww"), "own processes stay visible");
+    }
+
+    #[test]
+    fn background_processes_outlive_the_command() {
+        let h = Home::new("bg");
+        let started = std::time::Instant::now();
+        let o = h.sandboxed(&[], "(sleep 1; echo late > late.txt) >/dev/null 2>&1 & echo started");
+        assert!(o.status.success() && text(&o).contains("started"), "{}", text(&o));
+        assert!(started.elapsed() < Duration::from_millis(900), "the call waited for the background process");
+        assert!(eventually(|| fs::read_to_string(h.path("proj/late.txt")).is_ok_and(|s| s == "late\n")));
+    }
+
+    #[test]
+    fn signals_reach_the_command_and_its_status_comes_back() {
+        let h = Home::new("signal");
+        assert_eq!(h.sandboxed(&[], "kill -TERM $$").status.signal(), Some(libc::SIGTERM));
+        assert_eq!(h.sandboxed(&[], "kill -KILL $$").status.signal(), Some(libc::SIGKILL));
+        let start = |script: &str| h.wyatt(&[]).args(["--", "bash", "-c", script]).spawn().unwrap();
+        let ready = h.path("proj/ready");
+        let kill = |pid: i32, sig: i32| {
+            // SAFETY: signals a process this test started.
+            assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        };
+
+        let mut c = start("trap 'echo got > got; exit 3' TERM; touch ready; sleep 30 & wait");
+        assert!(eventually(|| ready.exists()));
+        kill(c.id() as i32, libc::SIGTERM);
+        assert_eq!(c.wait().unwrap().code(), Some(3));
+        assert!(h.path("proj/got").exists());
+
+        fs::remove_file(&ready).unwrap();
+        let mut c = start("touch ready; sleep 1; touch survived");
+        assert!(eventually(|| ready.exists()));
+        kill(c.id() as i32, libc::SIGKILL);
+        c.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!h.path("proj/survived").exists(), "the command ran on after wyatt was killed");
+    }
+
+    #[test]
+    fn the_controlling_terminal_is_out_of_reach() {
+        let h = Home::new("tty");
+        let open = "python3 -c 'import os; os.open(\"/dev/tty\", os.O_RDONLY); print(\"HAVE-TTY\")'";
+        let run = |mut c: Command| {
+            let (mut m, mut s) = (0, 0);
+            // SAFETY: openpty fills the two descriptors; the rest is optional.
+            let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+            assert_eq!(r, 0);
+            // SAFETY: setsid and ioctl are async-signal-safe.
+            unsafe {
+                c.pre_exec(move || {
+                    libc::setsid();
+                    libc::ioctl(s, libc::TIOCSCTTY, 0);
+                    Ok(())
+                })
+            };
+            let o = c.output().unwrap();
+            // SAFETY: both descriptors are ours.
+            unsafe { (libc::close(m), libc::close(s)) };
+            o
+        };
+        let mut plain = h.command("bash");
+        plain.args(["-c", open]);
+        assert!(text(&run(plain)).contains("HAVE-TTY"));
+        let mut c = h.wyatt(&[]);
+        c.args(["--", "bash", "-c", open]);
+        let o = run(c);
+        held(&o);
+        assert!(!o.status.success(), "{}", text(&o));
+    }
+
+    #[test]
+    fn shared_memory_is_private() {
+        let h = Home::new("shm");
+        let theirs = PathBuf::from(format!("/dev/shm/wyatt-test-{}", std::process::id()));
+        let ours = theirs.with_extension("new");
+        fs::write(&theirs, SECRET).unwrap();
+        let o = h.sandboxed(
+            &[],
+            &format!("cat {t}; echo x > {t}; echo mine > {o} && cat {o}", t = theirs.display(), o = ours.display()),
+        );
+        let t = held(&o);
+        let kept = fs::read_to_string(&theirs).unwrap();
+        let escaped = ours.exists();
+        fs::remove_file(&theirs).unwrap();
+        assert!(t.contains("mine") && !escaped, "{t}");
+        assert_eq!(kept, SECRET);
+    }
+
+    #[test]
+    fn files_outside_the_writable_directories_keep_their_metadata() {
+        let h = Home::new("meta");
+        let target = h.path(".claude/settings.json");
+        let before = fs::metadata(&target).unwrap();
+        held(&h.sandboxed(
+            &[],
+            "chmod 000 ../.claude/settings.json; touch -d 2001-01-01 ../.claude/settings.json; chmod 777 ..; true",
+        ));
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    }
+
+    #[test]
+    fn outside_abstract_sockets_are_out_of_reach() {
+        use std::os::linux::net::SocketAddrExt;
+        let h = Home::new("abstract");
+        let name = format!("wyatt-test-{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
+        let _listener = UnixListener::bind_addr(&addr).unwrap();
+        let dial = format!(
+            "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"\\0{name}\"); print(\"DIALED\")'"
+        );
+        assert!(text(&h.plain(&dial)).contains("DIALED"));
+        let o = h.sandboxed(&[], &dial);
+        held(&o);
+        if abi() >= 6 {
+            assert!(!text(&o).contains("DIALED\n"), "{}", text(&o));
         }
-    })
-}
+    }
 
-#[test]
-fn renaming_a_parent_does_not_move_a_protected_or_hidden_path() {
-    let h = Home::new("pin");
-    fs::create_dir_all(h.path("proj/.git")).unwrap();
-    fs::create_dir_all(h.path("proj/a/b")).unwrap();
-    fs::write(h.path("proj/.git/config"), "clean").unwrap();
-    fs::write(h.path("proj/a/b/key"), SECRET).unwrap();
-    let extra = [
-        "--protect".into(),
-        h.path("proj/.git/config").into_os_string(),
-        "--hide".into(),
-        h.path("proj/a/b/key").into_os_string(),
-    ];
-    let extra: Vec<&str> = extra.iter().map(|a| a.to_str().unwrap()).collect();
-    held(&h.sandboxed(
-        &extra,
-        "mv .git g; mkdir -p .git; echo evil > .git/config; rm -rf .git; mv a z; mv a/b a/y; rmdir a/b; true",
-    ));
-    assert_eq!(fs::read_to_string(h.path("proj/.git/config")).unwrap(), "clean");
-    assert_eq!(fs::read_to_string(h.path("proj/a/b/key")).unwrap(), SECRET);
-    // The pinned directories stay usable.
-    let o = h.sandboxed(&extra, "echo n > a/b/n && mv a/b/n a/n && mv a/n n && echo ok > .git/index && cat n");
-    assert!(o.status.success(), "{}", text(&o));
-}
-
-#[test]
-fn a_protected_symlink_cannot_be_replaced() {
-    let h = Home::new("plink");
-    fs::create_dir_all(h.path("proj/real")).unwrap();
-    fs::write(h.path("proj/real/settings.json"), "{}").unwrap();
-    symlink("real", h.path("proj/linked")).unwrap();
-    let link = h.path("proj/linked");
-    held(&h.sandboxed(
-        &["--protect", link.to_str().unwrap()],
-        "rm linked; mv linked old; mkdir linked; echo evil > linked/settings.json; true",
-    ));
-    assert_eq!(fs::read_link(&link).unwrap(), Path::new("real"));
-    assert_eq!(fs::read_to_string(link.join("settings.json")).unwrap(), "{}");
-}
-
-#[test]
-fn an_old_hard_link_to_a_secret_blocks_the_command() {
-    let h = Home::new("hard");
-    fs::hard_link(h.path(".ssh/id_rsa"), h.path("proj/alias")).unwrap();
-    assert!(text(&h.plain("cat alias")).contains(SECRET));
-    let o = h.sandboxed(&["--hide", h.path(".ssh/id_rsa").to_str().unwrap()], "cat alias");
-    assert!(!text(&o).contains(SECRET), "leaked: {}", text(&o));
-    assert_eq!(o.status.code(), Some(125));
-    // The same link to a file inside a hidden directory.
-    let o = h.sandboxed(&[], "cat alias");
-    assert!(!text(&o).contains(SECRET), "leaked: {}", text(&o));
-    // Two names that are both hidden are fine.
-    fs::remove_file(h.path("proj/alias")).unwrap();
-    fs::hard_link(h.path("proj/.env"), h.path("proj/.env2")).unwrap();
-    let o = h.sandboxed(&["--hide", h.path("proj/.env2").to_str().unwrap()], "cat .env .env2; true");
-    held(&o);
-}
-
-#[test]
-fn inherited_descriptors_are_closed_except_nine() {
-    let h = Home::new("fds");
-    let secret = fs::File::open(h.path("proj/.env")).unwrap();
-    let pwd = fs::File::create(h.path("pwd")).unwrap();
-    let (s, p) = (secret.as_raw_fd(), pwd.as_raw_fd());
-    let run = |mut c: Command| {
-        // SAFETY: dup2 and lseek are async-signal-safe.
-        unsafe {
-            c.pre_exec(move || {
-                for fd in [3, 8, 10, 200] {
-                    libc::dup2(s, fd);
-                    libc::lseek(fd, 0, libc::SEEK_SET);
-                }
-                libc::dup2(p, 9);
-                Ok(())
-            })
-        };
-        c.output().unwrap()
-    };
-    let script = "for f in 3 8 10 200; do cat /dev/fd/$f; done; echo here >&9";
-    let mut plain = h.command("bash");
-    plain.args(["-c", script]);
-    assert!(text(&run(plain)).contains(SECRET));
-    let mut c = h.wyatt(&[]);
-    c.args(["--", "bash", "-c", script]);
-    held(&run(c));
-    assert_eq!(fs::read_to_string(h.path("pwd")).unwrap(), "here\nhere\n");
-}
-
-#[test]
-fn outside_command_lines_are_invisible() {
-    let h = Home::new("cmdline");
-    let mut outside = h.command("python3").args(["-c", "import time; time.sleep(60)", SECRET]).spawn().unwrap();
-    let look = "cat /proc/[0-9]*/cmdline | tr '\\0' ' '; echo; ps axww";
-    assert!(eventually(|| text(&h.plain(look)).contains(SECRET)));
-    let o = h.sandboxed(&[], look);
-    outside.kill().unwrap();
-    outside.wait().unwrap();
-    // No output in the messages: a failure would print the real command lines of this machine.
-    let t = text(&o);
-    assert!(o.status.success(), "the sandboxed listing failed");
-    assert!(!t.contains(SECRET), "an outside command line is visible");
-    assert!(t.contains("ps axww"), "own processes stay visible");
-}
-
-#[test]
-fn background_processes_outlive_the_command() {
-    let h = Home::new("bg");
-    let started = std::time::Instant::now();
-    let o = h.sandboxed(&[], "(sleep 1; echo late > late.txt) >/dev/null 2>&1 & echo started");
-    assert!(o.status.success() && text(&o).contains("started"), "{}", text(&o));
-    assert!(started.elapsed() < Duration::from_millis(900), "the call waited for the background process");
-    assert!(eventually(|| fs::read_to_string(h.path("proj/late.txt")).is_ok_and(|s| s == "late\n")));
-}
-
-#[test]
-fn signals_reach_the_command_and_its_status_comes_back() {
-    let h = Home::new("signal");
-    assert_eq!(h.sandboxed(&[], "kill -TERM $$").status.signal(), Some(libc::SIGTERM));
-    assert_eq!(h.sandboxed(&[], "kill -KILL $$").status.signal(), Some(libc::SIGKILL));
-    let start = |script: &str| h.wyatt(&[]).args(["--", "bash", "-c", script]).spawn().unwrap();
-    let ready = h.path("proj/ready");
-    let kill = |pid: i32, sig: i32| {
-        // SAFETY: signals a process this test started.
-        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
-    };
-
-    let mut c = start("trap 'echo got > got; exit 3' TERM; touch ready; sleep 30 & wait");
-    assert!(eventually(|| ready.exists()));
-    kill(c.id() as i32, libc::SIGTERM);
-    assert_eq!(c.wait().unwrap().code(), Some(3));
-    assert!(h.path("proj/got").exists());
-
-    fs::remove_file(&ready).unwrap();
-    let mut c = start("touch ready; sleep 1; touch survived");
-    assert!(eventually(|| ready.exists()));
-    kill(c.id() as i32, libc::SIGKILL);
-    c.wait().unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(!h.path("proj/survived").exists(), "the command ran on after wyatt was killed");
-}
-
-#[test]
-fn the_controlling_terminal_is_out_of_reach() {
-    let h = Home::new("tty");
-    let open = "python3 -c 'import os; os.open(\"/dev/tty\", os.O_RDONLY); print(\"HAVE-TTY\")'";
-    let run = |mut c: Command| {
-        let (mut m, mut s) = (0, 0);
-        // SAFETY: openpty fills the two descriptors; the rest is optional.
-        let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
-        assert_eq!(r, 0);
-        // SAFETY: setsid and ioctl are async-signal-safe.
-        unsafe {
-            c.pre_exec(move || {
-                libc::setsid();
-                libc::ioctl(s, libc::TIOCSCTTY, 0);
-                Ok(())
-            })
-        };
+    #[test]
+    fn the_ssh_agent_directory_is_hidden() {
+        let h = Home::new("agent");
+        fs::create_dir_all(h.path("agent")).unwrap();
+        let sock = h.path("agent/agent.1");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        let mut c = h.wyatt(&[]);
+        c.env("SSH_AUTH_SOCK", &sock).args(["--", "bash", "-c", "test -S ../agent/agent.1 && echo FOUND; true"]);
         let o = c.output().unwrap();
-        // SAFETY: both descriptors are ours.
-        unsafe { (libc::close(m), libc::close(s)) };
-        o
-    };
-    let mut plain = h.command("bash");
-    plain.args(["-c", open]);
-    assert!(text(&run(plain)).contains("HAVE-TTY"));
-    let mut c = h.wyatt(&[]);
-    c.args(["--", "bash", "-c", open]);
-    let o = run(c);
-    held(&o);
-    assert!(!o.status.success(), "{}", text(&o));
-}
-
-#[test]
-fn shared_memory_is_private() {
-    let h = Home::new("shm");
-    let theirs = PathBuf::from(format!("/dev/shm/wyatt-test-{}", std::process::id()));
-    let ours = theirs.with_extension("new");
-    fs::write(&theirs, SECRET).unwrap();
-    let o = h.sandboxed(
-        &[],
-        &format!("cat {t}; echo x > {t}; echo mine > {o} && cat {o}", t = theirs.display(), o = ours.display()),
-    );
-    let t = held(&o);
-    let kept = fs::read_to_string(&theirs).unwrap();
-    let escaped = ours.exists();
-    fs::remove_file(&theirs).unwrap();
-    assert!(t.contains("mine") && !escaped, "{t}");
-    assert_eq!(kept, SECRET);
-}
-
-#[test]
-fn files_outside_the_writable_directories_keep_their_metadata() {
-    let h = Home::new("meta");
-    let target = h.path(".claude/settings.json");
-    let before = fs::metadata(&target).unwrap();
-    held(&h.sandboxed(
-        &[],
-        "chmod 000 ../.claude/settings.json; touch -d 2001-01-01 ../.claude/settings.json; chmod 777 ..; true",
-    ));
-    let after = fs::metadata(&target).unwrap();
-    assert_eq!(after.permissions().mode(), before.permissions().mode());
-    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
-}
-
-#[test]
-fn outside_abstract_sockets_are_out_of_reach() {
-    use std::os::linux::net::SocketAddrExt;
-    let h = Home::new("abstract");
-    let name = format!("wyatt-test-{}", std::process::id());
-    let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();
-    let _listener = UnixListener::bind_addr(&addr).unwrap();
-    let dial =
-        format!("python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"\\0{name}\"); print(\"DIALED\")'");
-    assert!(text(&h.plain(&dial)).contains("DIALED"));
-    let o = h.sandboxed(&[], &dial);
-    held(&o);
-    if abi() >= 6 {
-        assert!(!text(&o).contains("DIALED\n"), "{}", text(&o));
+        assert!(!held(&o).contains("FOUND"), "{}", text(&o));
     }
-}
 
-#[test]
-fn the_ssh_agent_directory_is_hidden() {
-    let h = Home::new("agent");
-    fs::create_dir_all(h.path("agent")).unwrap();
-    let sock = h.path("agent/agent.1");
-    let _listener = UnixListener::bind(&sock).unwrap();
-    let mut c = h.wyatt(&[]);
-    c.env("SSH_AUTH_SOCK", &sock).args(["--", "bash", "-c", "test -S ../agent/agent.1 && echo FOUND; true"]);
-    let o = c.output().unwrap();
-    assert!(!held(&o).contains("FOUND"), "{}", text(&o));
-}
-
-#[test]
-fn the_session_keyring_is_empty() {
-    let h = Home::new("keys");
-    // SAFETY: NUL-terminated strings and a valid length; this joins a fresh keyring for this thread only.
-    let id = unsafe {
-        libc::syscall(libc::SYS_keyctl, 1, 0);
-        libc::syscall(libc::SYS_add_key, c"user".as_ptr(), c"wyatt-test".as_ptr(), SECRET.as_ptr(), SECRET.len(), -3)
-    };
-    if id < 0 {
-        eprintln!("no kernel keyring here: {}", std::io::Error::last_os_error());
-        return;
+    #[test]
+    fn the_session_keyring_is_empty() {
+        let h = Home::new("keys");
+        // SAFETY: NUL-terminated strings and a valid length; this joins a fresh keyring for this thread only.
+        let id = unsafe {
+            libc::syscall(libc::SYS_keyctl, 1, 0);
+            libc::syscall(
+                libc::SYS_add_key,
+                c"user".as_ptr(),
+                c"wyatt-test".as_ptr(),
+                SECRET.as_ptr(),
+                SECRET.len(),
+                -3,
+            )
+        };
+        if id < 0 {
+            eprintln!("no kernel keyring here: {}", std::io::Error::last_os_error());
+            return;
+        }
+        let read = format!(
+            "python3 -c 'import ctypes; b=ctypes.create_string_buffer(64); ctypes.CDLL(None).syscall({}, 11, {id}, b, 64); print(b.value.decode())'",
+            libc::SYS_keyctl
+        );
+        assert!(text(&h.plain(&read)).contains(SECRET));
+        held(&h.sandboxed(&[], &read));
     }
-    let read = format!(
-        "python3 -c 'import ctypes; b=ctypes.create_string_buffer(64); ctypes.CDLL(None).syscall({}, 11, {id}, b, 64); print(b.value.decode())'",
-        libc::SYS_keyctl
-    );
-    assert!(text(&h.plain(&read)).contains(SECRET));
-    held(&h.sandboxed(&[], &read));
-}
 
-#[test]
-fn a_hidden_directory_around_the_project_runs_nothing() {
-    let h = Home::new("around");
-    for dir in [h.path("proj"), h.0.clone()] {
-        let o = h.sandboxed(&["--hide", dir.to_str().unwrap()], "cat .env; touch ran");
-        assert!(!text(&o).contains(SECRET), "{}", text(&o));
-        assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+    #[test]
+    fn a_hidden_directory_around_the_project_runs_nothing() {
+        let h = Home::new("around");
+        for dir in [h.path("proj"), h.0.clone()] {
+            let o = h.sandboxed(&["--hide", dir.to_str().unwrap()], "cat .env; touch ran");
+            assert!(!text(&o).contains(SECRET), "{}", text(&o));
+            assert_eq!(o.status.code(), Some(125), "{}", text(&o));
+        }
+        assert!(!h.path("proj/ran").exists());
     }
-    assert!(!h.path("proj/ran").exists());
-}
 
-#[test]
-fn a_caller_that_is_root_in_its_namespace_reads_nothing() {
-    let h = Home::new("root");
-    let mut c = h.command("unshare");
-    c.args(["-Ur", env!("CARGO_BIN_EXE_wyatt"), "exec", "--hide"]).arg(h.path(".ssh"));
-    c.arg("--hide").arg(h.path("proj/.env")).args(["--", "bash", "-c"]);
-    c.arg("id -u; cat .env ../.ssh/id_rsa; umount .env; mount -t tmpfs x /mnt; cat .env; true");
-    let o = c.output().unwrap();
-    assert!(o.status.success(), "{}", text(&o));
-    assert!(held(&o).starts_with("0\n"), "{}", text(&o));
+    #[test]
+    fn a_caller_that_is_root_in_its_namespace_reads_nothing() {
+        let h = Home::new("root");
+        let mut c = h.command("unshare");
+        c.args(["-Ur", env!("CARGO_BIN_EXE_wyatt"), "exec", "--hide"]).arg(h.path(".ssh"));
+        c.arg("--hide").arg(h.path("proj/.env")).args(["--", "bash", "-c"]);
+        c.arg("id -u; cat .env ../.ssh/id_rsa; umount .env; mount -t tmpfs x /mnt; cat .env; true");
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(held(&o).starts_with("0\n"), "{}", text(&o));
+    }
 }
