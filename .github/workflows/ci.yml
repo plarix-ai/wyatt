@@ -62,7 +62,7 @@ jobs:
       - run: packaging/test-install.sh
 
   macos:
-    # Its runners are scarce: start it by hand, and before every release.
+    # Not released yet, and its runners are scarce: start it by hand.
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:

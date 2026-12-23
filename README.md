@@ -6,7 +6,7 @@ Wyatt keeps your secrets out of the agent's reach and off the network, with no e
 
 ## Private files: the agent uses them, the model does not see them
 
-Wyatt labels the values in the files you list: the model sees `[[NAME_3]]`, you see the real value on screen and in the files it writes. It misses names you never listed in free text, images, `@file` and more ([all known limits](docs/PRIVATE.md#known-limits)). Claude Code on Linux only.
+Wyatt labels the values in the files you list: the model sees `[[NAME_3]]`, you see the real value on screen and in the files it writes. In free text it shows common English words and labels the rest. It misses images, `@file`, names that are also ordinary words, and more ([all known limits](docs/PRIVATE.md#known-limits)). Claude Code on Linux only.
 
 | File in your project | Meaning |
 |---|---|
