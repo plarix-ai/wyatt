@@ -140,13 +140,15 @@ fn is_ours(hook: &Json) -> bool {
     hook.get("command").and_then(Json::text).is_some_and(|c| c.ends_with(HOOK_ARGS) && c.contains("wyatt"))
 }
 
-/// Takes Wyatt's hooks out, and whatever only held them.
-fn strip(settings: &mut Json) {
+/// Takes Wyatt's hooks out, and whatever only held them, unless `original`
+/// shows it was there before.
+fn strip(settings: &mut Json, original: Option<&Json>) {
+    let had = original.and_then(|o| o.get("hooks"));
     let Json::Object(top) = settings else { return };
     let Some(at) = top.iter().position(|(k, _)| k == "hooks") else { return };
     let Json::Object(events) = &mut top[at].1 else { return };
     let mut removed = false;
-    events.retain_mut(|(_, groups)| {
+    events.retain_mut(|(event, groups)| {
         let Json::Array(groups) = groups else { return true };
         let mut emptied = false;
         groups.retain_mut(|group| {
@@ -159,9 +161,9 @@ fn strip(settings: &mut Json) {
             removed |= before != hooks.len();
             !ours_only
         });
-        !(groups.is_empty() && emptied)
+        !(groups.is_empty() && emptied) || had.and_then(|h| h.get(event)).is_some()
     });
-    if events.is_empty() && removed {
+    if events.is_empty() && removed && had.is_none() {
         top.remove(at);
     }
 }
@@ -277,15 +279,78 @@ fn diff(old: &str, new: &str) -> String {
     out
 }
 
+fn render(json: &Json) -> anyhow::Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(json)?))
+}
+
+/// Where the settings file really is, and the name its copies start with.
+fn target(path: &Path) -> anyhow::Result<(PathBuf, String)> {
+    let target = paths::canonical(&std::path::absolute(path)?);
+    let name = target.file_name().and_then(OsStr::to_str).context("the settings file has no name")?.to_string();
+    Ok((target, name))
+}
+
+/// Left beside a settings file that `init` had to create.
+fn created_mark(path: &Path) -> anyhow::Result<PathBuf> {
+    let (target, name) = target(path)?;
+    Ok(target.with_file_name(format!("{name}.wyatt-created")))
+}
+
+/// The copies of the file that hold no Wyatt hooks, newest first: what it was
+/// before an `init`.
+fn originals(path: &Path) -> anyhow::Result<Vec<(String, Json)>> {
+    let (target, name) = target(path)?;
+    let dir = target.parent().context("the settings path has no directory")?;
+    let prefix = format!("{name}.wyatt-backup");
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else { continue };
+        // The first copy has no time in its name and is the oldest.
+        found.push((rest.trim_start_matches('-').parse().unwrap_or(0), entry.path()));
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    let clean = |(_, file): (u64, PathBuf)| {
+        let (text, json) = read(&file).ok()?;
+        let mut stripped = json.clone();
+        strip(&mut stripped, None);
+        (stripped == json).then_some((text, json))
+    };
+    Ok(found.into_iter().filter_map(clean).collect())
+}
+
+/// The command of the Wyatt hook in these settings.
+fn installed_command(settings: &Json) -> Option<&str> {
+    let Some(Json::Array(groups)) = settings.get("hooks").and_then(|h| h.get("PreToolUse")) else { return None };
+    let hooks = groups.iter().filter_map(|g| g.get("hooks"));
+    hooks
+        .filter_map(|h| match h {
+            Json::Array(h) => Some(h),
+            _ => None,
+        })
+        .flatten()
+        .find(|h| is_ours(h))?
+        .get("command")?
+        .text()
+}
+
+/// Whether `text` is exactly what `init` makes of `original`, so that nobody
+/// has edited the file since.
+fn untouched(text: &str, original: &Json, command: &str) -> bool {
+    let mut made = original.clone();
+    strip(&mut made, None);
+    add_hooks(&mut made, command).is_ok() && render(&made).is_ok_and(|m| m == text)
+}
+
 /// Writes through a symlink, keeps a copy of what was there and keeps the
 /// file's mode. A managed file must be readable by the user who runs Claude.
 fn write(path: &Path, old: &str, new: &str, managed: bool) -> anyhow::Result<()> {
-    let target = paths::canonical(&std::path::absolute(path)?);
+    let (target, name) = target(path)?;
     let dir = target.parent().context("the settings path has no directory")?;
     fs::DirBuilder::new().recursive(true).mode(if managed { 0o755 } else { 0o700 }).create(dir)?;
     let mode = fs::metadata(&target).map_or(if managed { 0o644 } else { 0o600 }, |m| m.permissions().mode() & 0o777);
-    let name = target.file_name().and_then(OsStr::to_str).context("the settings file has no name")?;
-    if !old.is_empty() {
+    // An empty file is copied too: it must come back as an empty file.
+    if target.exists() {
         let mut backup = dir.join(format!("{name}.wyatt-backup"));
         if backup.exists() {
             backup = dir.join(format!("{name}.wyatt-backup-{}", clock::now_ms()));
@@ -377,13 +442,16 @@ fn apply(path: &Path, old: &str, before: &Json, after: &Json, managed: bool, dry
     if before == after {
         return Ok(false);
     }
-    let new = format!("{}\n", serde_json::to_string_pretty(after)?);
-    if dry_run {
-        print!("{}:\n{}", path.display(), diff(old, &new));
-    } else {
-        write(path, old, &new, managed)?;
-    }
+    replace(path, old, &render(after)?, managed, dry_run)?;
     Ok(true)
+}
+
+fn replace(path: &Path, old: &str, new: &str, managed: bool, dry_run: bool) -> anyhow::Result<()> {
+    if dry_run {
+        print!("{}:\n{}", path.display(), diff(old, new));
+        return Ok(());
+    }
+    write(path, old, new, managed)
 }
 
 pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow::Result<()> {
@@ -400,11 +468,18 @@ pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyho
     }
     let mut after = before.clone();
     if !installed(&after, &command) {
-        strip(&mut after);
+        strip(&mut after, None);
         add_hooks(&mut after, &command)?;
     }
+    let new_file = !path.exists();
     let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
     if !dry_run {
+        let mark = created_mark(&path)?;
+        if new_file {
+            fs::write(mark, "")?;
+        } else if changed {
+            let _ = fs::remove_file(mark);
+        }
         let what = if changed { "Installed in" } else { "Already installed in" };
         println!("{what} {}. Restart Claude Code to use it.", path.display());
     }
@@ -419,10 +494,27 @@ pub fn remove(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow
     let path = settings_path(settings, managed);
     need_root(&path, managed, dry_run, "uninstall")?;
     let (old, before) = read(&path)?;
-    let mut after = before.clone();
-    strip(&mut after);
-    let changed = apply(&path, &old, &before, &after, managed, dry_run)?;
+    let originals = originals(&path)?;
+    let mark = created_mark(&path)?;
+    let command = installed_command(&before);
+    let unedited = |original: &Json| command.is_some_and(|c| untouched(&old, original, c));
+    let changed = if mark.exists() && unedited(&Json::Object(Vec::new())) {
+        if dry_run {
+            print!("{}:\n{}", path.display(), diff(&old, ""));
+        } else {
+            fs::remove_file(target(&path)?.0).with_context(|| format!("removing {}", path.display()))?;
+        }
+        true
+    } else if let Some((original, _)) = originals.iter().find(|(_, json)| unedited(json)) {
+        replace(&path, &old, original, managed, dry_run)?;
+        true
+    } else {
+        let mut after = before.clone();
+        strip(&mut after, originals.first().map(|o| &o.1));
+        apply(&path, &old, &before, &after, managed, dry_run)?
+    };
     if !dry_run {
+        let _ = fs::remove_file(mark);
         let what = if changed { "Removed from" } else { "Wyatt was not in" };
         println!("{what} {}", path.display());
     }
