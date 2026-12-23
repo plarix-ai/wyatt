@@ -31,6 +31,9 @@ const CONTEXT: &str = "Wyatt is on. Shell commands run in a sandbox where secret
     files, run it as `wyatt-secrets <command>`: it has no network, their values are redacted and every file it writes is thrown away when it ends. When Wyatt blocks \
     something, do not work around it; tell the user.";
 
+const QUARANTINED: &str = "Wyatt moved an instruction file that a shell command created at the top of the \
+project into its state directory. Write such files with the file tools.";
+
 const HOME_STARTUP: &[&str] = &[
     ".bashrc",
     ".bash_profile",
@@ -347,11 +350,13 @@ impl Turn {
             let why = format!("{} showed up in the output of {}", high.join(", "), call.name);
             self.label(&[(SECRET, why)])?;
         }
+        let moved = call.kind == Kind::Shell && self.quarantine_new_memory()?;
         self.sweep()?;
         if !found.is_empty() {
             self.record("after", Some(call), json!({ "redacted": found }))?;
         }
-        Ok(Reply { output: (!found.is_empty()).then_some(output), ..Reply::default() })
+        let output = (!found.is_empty()).then_some(output);
+        Ok(Reply { output, note: moved.then_some(QUARANTINED), ..Reply::default() })
     }
 
     /// Adds labels to the session. The first `untrusted` also remembers the

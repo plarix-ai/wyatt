@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
 use super::{Call, Kind, Turn};
 use crate::state::{self, Stamp, UNTRUSTED};
-use crate::{agents, config, paths};
+use crate::{agents, clock, config, paths};
 
 impl Turn {
     pub(super) fn is_memory(&self, path: &Path) -> bool {
@@ -83,6 +83,34 @@ impl Turn {
         self.label_files(&changed, UNTRUSTED, &reason)?;
         self.state.update_session(&self.ctx.session_id, |s| s.memory = Some(now.clone()))?;
         Ok(())
+    }
+
+    /// A command may not write instruction files, and the sandbox cannot stop
+    /// it from making a missing one. So one that appears at the top of the
+    /// project during a command of an untrusted session is moved aside.
+    pub(super) fn quarantine_new_memory(&self) -> anyhow::Result<bool> {
+        let Some(before) = &self.session.memory else { return Ok(false) };
+        let ledger = self.state.ledger()?;
+        let mut moved = false;
+        for name in agents::ALL.iter().flat_map(|a| a.memory_names) {
+            let file = self.project.join(name);
+            let key = file.to_string_lossy().into_owned();
+            // The ledger has the files a file tool wrote.
+            if before.contains_key(&key) || ledger.contains_key(&key) || fs::symlink_metadata(&file).is_err() {
+                continue;
+            }
+            let dir = self.state_dir.join("quarantine");
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            let kept = dir.join(format!("{}-{name}", clock::now_ms()));
+            // The state directory may be on another filesystem.
+            if fs::rename(&file, &kept).is_err() {
+                fs::copy(&file, &kept)?;
+                fs::remove_file(&file)?;
+            }
+            self.audit("quarantine", json!({ "file": file, "kept": kept }))?;
+            moved = true;
+        }
+        Ok(moved)
     }
 
     pub(super) fn label_files(&self, files: &[&String], label: &str, reason: &str) -> anyhow::Result<()> {

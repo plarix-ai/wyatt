@@ -116,7 +116,17 @@ fn answer(input: &Input, reply: Reply) -> Option<Value> {
             }
         }
         // Only a successful call's output can be replaced.
-        "PostToolUse" => drop(out.insert("updatedToolOutput".into(), reply.output?)),
+        "PostToolUse" | "PostToolUseFailure" => {
+            if let Some(o) = reply.output.filter(|_| name == "PostToolUse") {
+                out.insert("updatedToolOutput".into(), o);
+            }
+            if let Some(n) = reply.note {
+                out.insert("additionalContext".into(), n.into());
+            }
+            if out.is_empty() {
+                return None;
+            }
+        }
         "SessionStart" => drop(out.insert("additionalContext".into(), reply.note?.into())),
         "ConfigChange" => {
             return reply.verdict.map(|_| json!({ "decision": "block", "reason": format!("wyatt: {}", reply.reason) }));
