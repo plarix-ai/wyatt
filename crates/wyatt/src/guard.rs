@@ -10,6 +10,23 @@ use crate::state::{SECRET, Session, UNTRUSTED};
 
 const SECRETS_PREFIX: &str = "wyatt-secrets";
 
+/// What a tool does, whatever the agent calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Shell,
+    Read,
+    Write,
+    /// Reads the contents of everything below a directory.
+    Search,
+    /// Brings outside content into the session.
+    Fetch,
+    /// Puts content where others can read it.
+    Publish,
+    /// A call to an MCP server, by its name.
+    Mcp(String),
+    Other,
+}
+
 /// What the hook looked up on disk about one call.
 #[derive(Debug, Default)]
 pub struct Facts {
@@ -53,20 +70,9 @@ fn allow(run: Run, labels: Vec<(&'static str, String)>) -> Decision {
     Decision { verdict: Verdict::Allow, reason: "allowed".into(), run, labels }
 }
 
-/// The shell command of a call, for the tools that run one.
-pub fn shell_command<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
-    match tool {
-        "Bash" | "Monitor" => input["command"].as_str(),
-        _ => None,
-    }
-}
-
-/// The server a tool call talks to, if it is an MCP call.
-fn mcp_server<'a>(tool: &'a str, input: &'a Value) -> Option<&'a str> {
-    match tool {
-        "ListMcpResourcesTool" | "ReadMcpResourceTool" => Some(input["server"].as_str().unwrap_or("")),
-        _ => tool.strip_prefix("mcp__").map(|rest| rest.split("__").next().unwrap_or(rest)),
-    }
+/// The shell command of a shell call.
+pub fn command(input: &Value) -> Option<&str> {
+    input["command"].as_str()
 }
 
 /// The command after `wyatt-secrets`, if the line starts with it.
@@ -155,20 +161,22 @@ fn bash(command: &str, session: &Session, facts: &Facts) -> Decision {
     allow(run, labels)
 }
 
-fn built_in(tool: &str, input: &Value, session: &Session, config: &Config, facts: &Facts) -> Decision {
-    if let Some(command) = shell_command(tool, input) {
-        return bash(command, session, facts);
+fn built_in(kind: &Kind, input: &Value, session: &Session, config: &Config, facts: &Facts) -> Decision {
+    if *kind == Kind::Shell {
+        return match command(input) {
+            Some(c) => bash(c, session, facts),
+            None => deny("a shell call without a command"),
+        };
     }
     let secret = session.has(SECRET);
     let closed = || deny("this session has seen a secret, so nothing may leave the machine. Finish without this tool.");
-    if matches!(tool, "WebFetch" | "WebSearch") {
+    if *kind == Kind::Fetch {
         if secret {
             return closed();
         }
-        return allow(Run::AsIs, vec![(UNTRUSTED, format!("used {tool}"))]);
+        return allow(Run::AsIs, vec![(UNTRUSTED, "fetched content from outside".to_string())]);
     }
-    // Publishes a page, so it is a way out.
-    if tool == "Artifact" && secret {
+    if *kind == Kind::Publish && secret {
         return closed();
     }
     if let Some(path) = &facts.secret_path {
@@ -177,7 +185,7 @@ fn built_in(tool: &str, input: &Value, session: &Session, config: &Config, facts
              can run as `wyatt-secrets <command>` in Bash. To search a tree, use `rg` in Bash."
         ));
     }
-    if matches!(tool, "Edit" | "Write" | "NotebookEdit")
+    if *kind == Kind::Write
         && let Some(path) = &facts.protected_path
     {
         return deny(format!(
@@ -188,7 +196,7 @@ fn built_in(tool: &str, input: &Value, session: &Session, config: &Config, facts
     if let Some(path) = &facts.reads_untrusted {
         labels.push((UNTRUSTED, format!("read {path}, which is labelled untrusted")));
     }
-    if let Some(server) = mcp_server(tool, input) {
+    if let Kind::Mcp(server) = kind {
         if secret {
             return closed();
         }
@@ -200,8 +208,8 @@ fn built_in(tool: &str, input: &Value, session: &Session, config: &Config, facts
 }
 
 /// The built-in decision, made stricter by policy.yaml and never looser.
-pub fn decide(tool: &str, input: &Value, session: &Session, config: &Config, facts: &Facts) -> Decision {
-    let mut d = built_in(tool, input, session, config, facts);
+pub fn decide(kind: &Kind, input: &Value, session: &Session, config: &Config, facts: &Facts) -> Decision {
+    let mut d = built_in(kind, input, session, config, facts);
     match &facts.extra {
         Some(o) if o.verdict == Verdict::Deny => deny(format!("{} (rule `{}`)", o.reason, o.rule)),
         Some(o) if o.verdict == Verdict::Approve && d.verdict == Verdict::Allow => {
@@ -226,13 +234,13 @@ mod tests {
         s
     }
 
-    fn call(tool: &str, input: Value, labels: &[&str], facts: Facts) -> Decision {
+    fn call(kind: Kind, input: Value, labels: &[&str], facts: Facts) -> Decision {
         let config = Config { trusted_mcp: vec!["mine".into()], ..Config::default() };
-        decide(tool, &input, &session(labels), &config, &facts)
+        decide(&kind, &input, &session(labels), &config, &facts)
     }
 
     fn sh(command: &str, labels: &[&str]) -> Decision {
-        call("Bash", json!({ "command": command }), labels, Facts::default())
+        call(Kind::Shell, json!({ "command": command }), labels, Facts::default())
     }
 
     fn added(d: &Decision) -> Vec<&str> {
@@ -243,7 +251,7 @@ mod tests {
     fn bash_runs_in_the_sandbox() {
         let d = sh("cargo test", &[]);
         assert_eq!((d.verdict, &d.run, added(&d)), (Verdict::Allow, &Run::Sandbox, vec![]));
-        assert_eq!(call("Monitor", json!({"command": "ls"}), &[], Facts::default()).run, Run::Sandbox);
+        assert_eq!(call(Kind::Shell, json!({}), &[], Facts::default()).verdict, Verdict::Deny);
     }
 
     #[test]
@@ -278,7 +286,7 @@ mod tests {
     fn brokered_commands_stop_after_a_secret() {
         let go = |labels: &[&str]| {
             let facts = Facts { brokered: true, ..Facts::default() };
-            call("Bash", json!({"command": "git push"}), labels, facts)
+            call(Kind::Shell, json!({"command": "git push"}), labels, facts)
         };
         assert_eq!(go(&[UNTRUSTED]).run, Run::Brokered);
         assert_eq!(go(&[SECRET]).verdict, Verdict::Deny);
@@ -286,29 +294,31 @@ mod tests {
 
     #[test]
     fn web_and_mcp_taint_then_close() {
-        for tool in ["WebFetch", "WebSearch", "mcp__gh__get_issue"] {
-            assert_eq!(added(&call(tool, json!({}), &[], Facts::default())), [UNTRUSTED], "{tool}");
-            assert_eq!(call(tool, json!({}), &[SECRET], Facts::default()).verdict, Verdict::Deny, "{tool}");
+        for kind in [Kind::Fetch, Kind::Mcp("gh".into())] {
+            assert_eq!(added(&call(kind.clone(), json!({}), &[], Facts::default())), [UNTRUSTED], "{kind:?}");
+            assert_eq!(call(kind.clone(), json!({}), &[SECRET], Facts::default()).verdict, Verdict::Deny, "{kind:?}");
         }
-        assert!(added(&call("mcp__mine__x", json!({}), &[], Facts::default())).is_empty());
-        assert_eq!(call("mcp__mine__x", json!({}), &[SECRET], Facts::default()).verdict, Verdict::Deny);
+        assert_eq!(call(Kind::Publish, json!({}), &[SECRET], Facts::default()).verdict, Verdict::Deny);
+        let mine = || Kind::Mcp("mine".into());
+        assert!(added(&call(mine(), json!({}), &[], Facts::default())).is_empty());
+        assert_eq!(call(mine(), json!({}), &[SECRET], Facts::default()).verdict, Verdict::Deny);
     }
 
     #[test]
     fn secret_and_protected_paths() {
         let secret = || Facts { secret_path: Some("/p/.env".into()), ..Facts::default() };
         let locked = || Facts { protected_path: Some("/h/.bashrc".into()), ..Facts::default() };
-        for tool in ["Read", "Edit", "Write", "NotebookEdit", "Grep", "Glob", "Other"] {
-            assert_eq!(call(tool, json!({}), &[], secret()).verdict, Verdict::Deny, "{tool}");
+        for kind in [Kind::Read, Kind::Write, Kind::Search, Kind::Other] {
+            assert_eq!(call(kind.clone(), json!({}), &[], secret()).verdict, Verdict::Deny, "{kind:?}");
         }
-        assert_eq!(call("Write", json!({}), &[], locked()).verdict, Verdict::Deny);
-        assert_eq!(call("Read", json!({}), &[], locked()).verdict, Verdict::Allow);
+        assert_eq!(call(Kind::Write, json!({}), &[], locked()).verdict, Verdict::Deny);
+        assert_eq!(call(Kind::Read, json!({}), &[], locked()).verdict, Verdict::Allow);
     }
 
     #[test]
     fn reading_a_labelled_file_taints() {
         let facts = Facts { reads_untrusted: Some("/p/CLAUDE.md".into()), ..Facts::default() };
-        assert_eq!(added(&call("Read", json!({}), &[], facts)), [UNTRUSTED]);
+        assert_eq!(added(&call(Kind::Read, json!({}), &[], facts)), [UNTRUSTED]);
     }
 
     #[test]
@@ -317,9 +327,9 @@ mod tests {
             extra: Some(Overlay { verdict, rule: "r".into(), reason: "no".into() }),
             ..Facts::default()
         };
-        assert_eq!(call("Read", json!({}), &[], extra(Verdict::Deny)).verdict, Verdict::Deny);
-        assert_eq!(call("Read", json!({}), &[], extra(Verdict::Approve)).verdict, Verdict::Approve);
-        let held = call("WebFetch", json!({}), &[SECRET], extra(Verdict::Approve));
+        assert_eq!(call(Kind::Read, json!({}), &[], extra(Verdict::Deny)).verdict, Verdict::Deny);
+        assert_eq!(call(Kind::Read, json!({}), &[], extra(Verdict::Approve)).verdict, Verdict::Approve);
+        let held = call(Kind::Fetch, json!({}), &[SECRET], extra(Verdict::Approve));
         assert_eq!(held.verdict, Verdict::Deny);
     }
 }

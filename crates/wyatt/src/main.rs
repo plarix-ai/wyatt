@@ -1,3 +1,4 @@
+mod agents;
 mod audit;
 mod broker;
 mod clock;
@@ -7,6 +8,7 @@ mod guard;
 mod paths;
 mod sandbox;
 mod secrets;
+mod session;
 mod spec;
 mod state;
 mod term;
@@ -263,7 +265,7 @@ fn main() -> ExitCode {
         }
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
         Cmd::Hook { cmd: HookCmd::Secrets { state, project, env_file, command } } => {
-            cmd::hook::secrets_run(&state, &project, &env_file, &command).map(ExitCode::from)
+            session::secrets_run(&state, &project, &env_file, &command).map(ExitCode::from)
         }
         Cmd::Init { agent: AgentCmd::Claude { settings, managed, dry_run } } => {
             ok(cmd::init::install(settings, managed, dry_run))
