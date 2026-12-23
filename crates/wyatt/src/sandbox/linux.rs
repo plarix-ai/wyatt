@@ -107,6 +107,7 @@ fn new_namespaces(net: bool) -> io::Result<()> {
     fs::write("/proc/self/setgroups", "deny").map_err(ctx("setgroups"))?;
     fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).map_err(ctx("uid_map"))?;
     fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).map_err(ctx("gid_map"))?;
+    super::forbid_nested_userns()?;
     mount(Path::new("none"), Path::new("/"), "", libc::MS_REC | libc::MS_SLAVE, "").map_err(|e| {
         io::Error::new(
             e.kind(),
