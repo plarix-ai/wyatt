@@ -24,7 +24,7 @@ struct Stored {
     write: Vec<Vec<u8>>,
     net: bool,
     keep_env: Vec<String>,
-    sealed: bool,
+    keep: bool,
 }
 
 fn pack(paths: &[PathBuf]) -> Vec<Vec<u8>> {
@@ -44,7 +44,7 @@ fn file(state: &Path, id: &str) -> io::Result<PathBuf> {
     Ok(state.join("spec").join(format!("{id}.json")))
 }
 
-fn remove_stale(dir: &Path) -> io::Result<()> {
+pub fn remove_stale(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -70,7 +70,7 @@ pub fn save(state: &Path, spec: &Spec, keep_env: &[String]) -> io::Result<String
         write: pack(&spec.write),
         net: spec.net,
         keep_env: keep_env.to_vec(),
-        sealed: spec.sealed,
+        keep: spec.keep,
     };
     let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(file(state, &id)?)?;
     f.write_all(&serde_json::to_vec(&stored)?)?;
@@ -93,6 +93,6 @@ pub fn take(state: &Path, id: &str) -> io::Result<(Spec, Vec<String>)> {
     fs::remove_file(&path)?;
     let s: Stored = serde_json::from_slice(&bytes)?;
     let (hide, protect, write) = (unpack(s.hide), unpack(s.protect), unpack(s.write));
-    let spec = Spec { hide, protect, write, net: s.net, scratch: None, sealed: s.sealed };
+    let spec = Spec { hide, protect, write, net: s.net, scratch: None, keep: s.keep };
     Ok((spec, s.keep_env))
 }
