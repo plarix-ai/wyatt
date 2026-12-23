@@ -6,4 +6,5 @@ pub mod hook;
 pub mod init;
 pub mod labels;
 pub mod policy;
+pub mod private;
 pub mod scan;

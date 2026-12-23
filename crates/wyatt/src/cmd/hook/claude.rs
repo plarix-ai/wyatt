@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use wyatt_core::Verdict;
 
 use crate::agents::CLAUDE;
+use crate::cmd::private;
 use crate::paths;
 use crate::session::{self, Call, Context, Event, Kind, Reply};
 
@@ -29,6 +30,8 @@ struct Input {
     error: Value,
     source: String,
     file_path: Option<PathBuf>,
+    prompt: String,
+    delta: String,
 }
 
 /// Returns the process exit code: 0, or 2 to block a tool call.
@@ -140,16 +143,55 @@ fn answer(input: &Input, reply: Reply) -> Option<Value> {
     Some(json!({ "hookSpecificOutput": out }))
 }
 
+fn project_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_PROJECT_DIR").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// The values of the labels in a piece of a reply, for the screen only. A label
+/// holds no newline and a piece is whole lines, so none is ever cut in two. A
+/// failure leaves the labels on the screen, so it is not reported.
+fn display(input: &Input) -> Option<Value> {
+    if !input.delta.contains("[[") {
+        return None;
+    }
+    let state = private::open().ok()?;
+    let project = private::project(&state, &input.session_id, project_dir(), &input.cwd).ok()?;
+    let shown = private::display(&state, &project, &input.delta).ok()??;
+    Some(json!({ "hookSpecificOutput": { "hookEventName": "MessageDisplay", "displayContent": shown } }))
+}
+
+/// Blocks a prompt that holds a private value and hands the person the labeled
+/// one. The reason is shown to them and never enters the context.
+fn check_prompt(input: &Input) -> anyhow::Result<Option<Value>> {
+    let state = private::open()?;
+    let project = private::project(&state, &input.session_id, project_dir(), &input.cwd)?;
+    // Claude Code's marks around pasted text are not for sending again.
+    let mark = |l: &str| l.starts_with("<pasted_content id=") || l.starts_with("</pasted_content id=");
+    let prompt = input.prompt.lines().filter(|l| !mark(l)).collect::<Vec<_>>().join("\n");
+    let Some(labeled) = private::check_prompt(&state, &project, &prompt)? else { return Ok(None) };
+    private::record_block(&state, CLAUDE.name, &input.session_id)?;
+    Ok(Some(json!({
+        "decision": "block",
+        "reason": format!("{}\n\n{labeled}", private::BLOCKED),
+        "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": true },
+    })))
+}
+
 fn run() -> anyhow::Result<Option<Value>> {
     let mut text = String::new();
     io::stdin().read_to_string(&mut text).context("reading the event")?;
     let input: Input = serde_json::from_str(&text).context("the event is not valid JSON")?;
+    match input.hook_event_name.as_str() {
+        "MessageDisplay" => return Ok(display(&input)),
+        "UserPromptSubmit" => return check_prompt(&input),
+        _ => {}
+    }
     let Some(event) = event(&input) else { return Ok(None) };
     let ctx = Context {
         agent: &CLAUDE,
         session_id: input.session_id.clone(),
         cwd: input.cwd.clone(),
-        project: std::env::var_os("CLAUDE_PROJECT_DIR").filter(|p| !p.is_empty()).map(PathBuf::from),
+        project: project_dir(),
         scratch: input.scratchpad_dir.iter().filter(|d| d.starts_with("/tmp")).cloned().collect(),
         own_output: tool_results(&input),
     };

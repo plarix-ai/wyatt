@@ -117,6 +117,10 @@ impl State {
         Ok(State { dir: dir.to_path_buf() })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn session_file(&self, id: &str) -> io::Result<PathBuf> {
         Ok(self.dir.join("sessions").join(format!("{}.json", valid_id(id)?)))
     }
