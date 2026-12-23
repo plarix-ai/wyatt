@@ -31,6 +31,8 @@ const BASE: &str = r##"(version 1)
 (deny appleevent-send)
 (deny job-creation)
 (deny lsopen)
+; The arguments and environment of a process are a sysctl, not process-info.
+(deny sysctl-read (sysctl-name-prefix "kern.procargs"))
 (deny process-info*)
 (allow process-info* (target same-sandbox))
 (deny signal)
@@ -53,7 +55,8 @@ const NETWORK_ON: &str = r#"(allow mach-lookup
   (global-name "com.apple.ocspd")
   (global-name "com.apple.SystemConfiguration.DNSConfiguration")
   (global-name "com.apple.SystemConfiguration.configd"))
-(deny network-outbound (remote unix-socket))
+(deny network-outbound)
+(allow network-outbound (remote ip "*:*"))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))"#;
 
 /// Where macOS keeps passwords. securityd is refused above; this covers the files.
