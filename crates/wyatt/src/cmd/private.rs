@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -14,7 +14,9 @@ use wyatt_core::labels::{Cells, Form, Masker, Seen, Vault, as_is};
 use crate::audit::Audit;
 use crate::config::{self, Config};
 use crate::paths;
+use crate::session::cells;
 use crate::state::State;
+use crate::term::printable;
 
 pub fn open() -> anyhow::Result<State> {
     let dir = paths::state_dir();
@@ -53,20 +55,6 @@ pub fn has_private_files(project: &Path) -> anyhow::Result<bool> {
     Ok(!config(project)?.private_files()?.is_empty())
 }
 
-/// What the private tables among `files` hold.
-fn cells(files: &[PathBuf]) -> anyhow::Result<Cells> {
-    let mut cells = Cells::default();
-    for file in files {
-        let name = file.to_string_lossy();
-        let ext = file.extension().unwrap_or_default().to_ascii_lowercase();
-        if ["csv", "tsv", "json", "jsonl", "ndjson"].iter().any(|t| ext == *t) {
-            let text = fs::read_to_string(file).with_context(|| format!("reading the private file {name}"))?;
-            cells.read(&name, &text);
-        }
-    }
-    Ok(cells)
-}
-
 /// Runs a masker over the project's vault and saves the labels it made.
 fn masked(
     state: &State,
@@ -87,7 +75,7 @@ pub fn check_prompt(state: &State, project: &Path, prompt: &str) -> anyhow::Resu
     if files.is_empty() && vault.is_empty() {
         return Ok(None);
     }
-    let cells = cells(&files)?;
+    let cells = cells(&files, &[])?;
     // Most prompts hold nothing, and then nothing is locked or written.
     if Masker::new(&cells, &vault).mask(&mut vault, prompt) == prompt {
         return Ok(None);
@@ -105,11 +93,11 @@ pub fn record_block(state: &State, agent: &str, session: &str) -> anyhow::Result
     Ok(())
 }
 
-/// `text` with its values, if it holds a label. No walk and no lock: this runs
+/// `text` with its values for the screen, if it holds a label. No walk and no lock: this runs
 /// for every piece of a reply.
 pub fn display(state: &State, project: &Path, text: &str) -> anyhow::Result<Option<String>> {
     let shown = state.vault(project)?.reveal(text, as_is).into_owned();
-    Ok((shown != text).then_some(shown))
+    Ok((shown != text).then(|| printable(&shown)))
 }
 
 fn stdin() -> anyhow::Result<String> {
@@ -129,14 +117,16 @@ pub fn show(file: Option<&Path>) -> anyhow::Result<()> {
         Some(f) => fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
         None => stdin()?,
     };
-    print(&vault.reveal(&text, as_is))
+    let shown = vault.reveal(&text, as_is);
+    // A pipe or a file gets the values exactly.
+    if io::stdout().is_terminal() { print(&printable(&shown)) } else { print(&shown) }
 }
 
 pub fn label(as_text: bool, as_table: bool) -> anyhow::Result<()> {
     let state = open()?;
     let project = here(&state)?;
     let input = stdin()?;
-    let mut cells = cells(&config(&project)?.private_files()?)?;
+    let mut cells = cells(&config(&project)?.private_files()?, &[])?;
     if as_table {
         // Its own header names the columns, which stay readable.
         let name = if input.trim_start().starts_with(['{', '[']) { "stdin.jsonl" } else { "stdin.csv" };
@@ -193,7 +183,7 @@ pub fn list(show: bool) -> anyhow::Result<()> {
     for (column, labels) in by_column(&vault)? {
         if show {
             println!("{column}");
-            labels.iter().for_each(|(_, l)| println!("    {l}  {}", vault.reveal(l, as_is)));
+            labels.iter().for_each(|(_, l)| println!("    {l}  {}", printable(&vault.reveal(l, as_is))));
         } else {
             let labels: Vec<&str> = labels.iter().map(|(_, l)| l.as_str()).collect();
             println!("{column}  {}", labels.join(" "));
