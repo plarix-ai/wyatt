@@ -108,6 +108,10 @@ impl State {
         Ok(State { dir: dir.to_path_buf() })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn session_file(&self, id: &str) -> io::Result<PathBuf> {
         Ok(self.dir.join("sessions").join(format!("{}.json", valid_id(id)?)))
     }
@@ -159,20 +163,17 @@ impl State {
         read(&self.dir.join("files.json"))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     fn vault_file(&self, project: &Path) -> PathBuf {
         let name = hex::encode(Sha256::digest(project.as_os_str().as_bytes()));
         self.dir.join("vault").join(format!("{}.json", &name[..32]))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     /// The labels of a project's private values. The directory is one no
     /// sandboxed command can read.
     pub fn vault(&self, project: &Path) -> io::Result<Vault> {
         read(&self.vault_file(project))
     }
 
-    #[expect(dead_code, reason = "for the command that opens private files")]
     pub fn update_vault(&self, project: &Path, change: impl FnOnce(&mut Vault)) -> io::Result<Vault> {
         self.update(&self.vault_file(project), change)
     }
