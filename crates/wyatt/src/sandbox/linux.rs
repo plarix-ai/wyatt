@@ -34,6 +34,9 @@ const SOCKETS: &[&str] =
 /// can write to the user's terminal can send it escape sequences.
 const DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full", "/dev/shm", "/dev/ptmx", "/dev/pts"];
 
+/// statvfs flag from the kernel headers; the libc crate has no name for it on musl.
+const ST_RELATIME: libc::c_ulong = 4096;
+
 const FS_WRITE_FILE: u64 = 1 << 1;
 const FS_CREATE_AND_REMOVE: u64 = 0x1ff << 4; // remove_dir .. make_sym
 const FS_REFER: u64 = 1 << 13;
@@ -87,7 +90,7 @@ fn remount_read_only(p: &Path) -> io::Result<()> {
         (libc::ST_NOEXEC, libc::MS_NOEXEC),
         (libc::ST_NOATIME, libc::MS_NOATIME),
         (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-        (libc::ST_RELATIME, libc::MS_RELATIME),
+        (ST_RELATIME, libc::MS_RELATIME),
     ] {
         if now & st != 0 {
             flags |= ms;
@@ -127,7 +130,7 @@ fn loopback_up() -> io::Result<()> {
         req.ifr_name[0] = b'l' as libc::c_char;
         req.ifr_name[1] = b'o' as libc::c_char;
         req.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
-        cvt(libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, &req).into()).map(drop)
+        cvt(libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS as _, &req).into()).map(drop)
     }
 }
 
