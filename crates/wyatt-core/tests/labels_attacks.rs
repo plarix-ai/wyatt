@@ -111,6 +111,38 @@ fn random_tables_show_no_cell_and_come_back_exactly() {
 }
 
 #[test]
+fn random_texts_come_back_exactly_and_mask_once() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for case in 0..1500 {
+        let rows: Vec<Vec<String>> = (0..2).map(|_| (0..3).map(|_| rng.value()).collect()).collect();
+        let mut cells = Cells::default();
+        cells.read("t.csv", &csv(&rows));
+        let text: String = (0..rng.below(8) + 1)
+            .map(|_| {
+                let value = if rng.below(2) == 0 { rows[rng.below(2)][rng.below(3)].clone() } else { rng.value() };
+                value + rng.pick(GLUE)
+            })
+            .collect();
+
+        let mut vault = Vault::default();
+        let masker = Masker::new(&cells, &vault);
+        let anywhere = masker.mask(&mut vault, &text).into_owned();
+        assert_eq!(vault.reveal(&anywhere, as_is), text, "case {case}: {anywhere:?}");
+        assert_eq!(masker.mask(&mut vault, &anywhere), anywhere, "case {case}: {text:?}");
+
+        let mut vault = Vault::default();
+        let private = masker.text(&mut vault, &text);
+        assert_eq!(vault.reveal(&private, as_is), text, "case {case}: {private:?}");
+        assert_eq!(masker.text(&mut vault, &private), private, "case {case}: {text:?}");
+        let mut seen = Seen::default();
+        seen.text(&private);
+        let out = masker.mask_output(&mut vault, &text, Form::Text, &seen);
+        assert_eq!(vault.reveal(&out, as_is), text, "case {case}: {out:?}");
+        assert_eq!(masker.mask_output(&mut vault, &out, Form::Text, &seen), out, "case {case}");
+    }
+}
+
+#[test]
 fn a_very_long_line_is_fine() {
     let mut cells = Cells::default();
     cells.read("t.csv", "id,name\n1,Marta Vexley\n");
@@ -194,4 +226,14 @@ fn a_name_is_found_in_any_case_and_alphabet() {
     // Chinese and Japanese put no space around a name.
     let out = masker.text(&mut vault, "请联系王小明先生");
     assert!(!out.contains("王小明"), "{out}");
+}
+
+#[test]
+fn a_full_name_that_is_part_of_a_word_does_not_hide_the_first_name() {
+    let mut cells = Cells::default();
+    cells.read("c.csv", "id,name\n1,Marta Vexley\n");
+    let mut vault = Vault::default();
+    let masker = Masker::new(&cells, &vault);
+    let out = masker.text(&mut vault, "Marta Vexleys account");
+    assert_eq!(out, "[[NAME_1]] Vexleys account");
 }

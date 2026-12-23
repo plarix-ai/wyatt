@@ -8,10 +8,11 @@
 //! wording of a private text.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -332,10 +333,7 @@ impl Masker {
             let added = vault.stored.added.contains(value);
             put(value, kind, if added { Reach::Everywhere } else { reach(value) });
         }
-        let finder = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(found.keys())
-            .expect("a list that fits in memory");
+        let finder = AhoCorasick::new(found.keys()).expect("a list that fits in memory");
         Masker {
             finder,
             known: found.into_values().collect(),
@@ -396,26 +394,47 @@ impl Masker {
     }
 
     fn replace<'a>(&self, vault: &mut Vault, text: &'a str, place: Reach) -> Cow<'a, str> {
-        let hit = |m: &aho_corasick::Match| {
-            self.known[m.pattern().as_usize()].1 <= place && stands_alone(text, m.start(), m.end())
-        };
-        if !self.finder.find_iter(&fold(text)).any(|m| hit(&m)) {
+        if self.hits(text, place).is_empty() {
             return Cow::Borrowed(text);
         }
         Cow::Owned(outside_labels(vault, text, |vault, part, out| {
             let mut from = 0;
-            for m in self.finder.find_iter(&fold(part)) {
-                let (kind, reach) = &self.known[m.pattern().as_usize()];
-                if *reach > place || !stands_alone(part, m.start(), m.end()) {
-                    continue;
-                }
-                out.push_str(&part[from..m.start()]);
+            for (start, end, kind) in self.hits(part, place) {
+                out.push_str(&part[from..start]);
                 // The text as it is here, so that it comes back exactly.
-                out.push_str(&vault.label(kind, &part[m.start()..m.end()]));
-                from = m.end();
+                out.push_str(&vault.label(kind, &part[start..end]));
+                from = end;
             }
             out.push_str(&part[from..]);
         }))
+    }
+
+    /// Start, end and kind of each value of `text` to label, the longest first.
+    fn hits(&self, text: &str, place: Reach) -> Vec<(usize, usize, &str)> {
+        // Every match is looked at: a long one that is part of another word
+        // must not hide a shorter one that stands alone.
+        let mut hits: Vec<_> = self
+            .finder
+            .find_overlapping_iter(&fold(text))
+            .filter_map(|m| {
+                let (kind, reach) = &self.known[m.pattern().as_usize()];
+                (*reach <= place && stands_alone(text, m.start(), m.end())).then_some((
+                    m.start(),
+                    m.end(),
+                    kind.as_str(),
+                ))
+            })
+            .collect();
+        hits.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
+        let mut from = 0;
+        hits.retain(|&(start, end, _)| {
+            let free = start >= from;
+            if free {
+                from = end;
+            }
+            free
+        });
+        hits
     }
 }
 
