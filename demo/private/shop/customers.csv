@@ -1,0 +1,6 @@
+id,name,email,balance
+C1,Marta Vexley,marta.vexley@example.com,1840.50
+C2,Oren Talbrook,oren.talbrook@example.com,92.10
+C3,Liesel Quandry,liesel.quandry@example.com,27310.00
+C4,Tobin Marrowick,tobin.marrowick@example.com,415.40
+C5,$(touch pwned),test.customer@example.com,12.00
