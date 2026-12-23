@@ -136,4 +136,7 @@ fn a_name_is_found_in_any_case_and_alphabet() {
         assert!(out.starts_with("cc [[NAME_") && out.ends_with("]], today"), "{name}: {out}");
         assert_eq!(vault.reveal(&out, as_is), format!("cc {name}, today"));
     }
+    // Chinese and Japanese put no space around a name.
+    let out = masker.text(&mut vault, "请联系王小明先生");
+    assert!(!out.contains("王小明"), "{out}");
 }

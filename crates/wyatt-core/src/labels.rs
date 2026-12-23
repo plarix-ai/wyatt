@@ -304,7 +304,9 @@ fn fold(text: &str) -> String {
 
 /// Whether nothing that belongs to the same word touches `text[start..end]`.
 fn stands_alone(text: &str, start: usize, end: usize) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Chinese and Japanese put no space between a name and the next word.
+    let cjk = |c: char| matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
+    let word = |c: char| (c.is_alphanumeric() && !cjk(c)) || c == '_';
     let inside = |edge: Option<char>, next: Option<char>| edge.is_some_and(word) && next.is_some_and(word);
     !inside(text[start..end].chars().next(), text[..start].chars().next_back())
         && !inside(text[start..end].chars().next_back(), text[end..].chars().next())
