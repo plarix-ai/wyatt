@@ -1,5 +1,4 @@
 //! Which files are secrets: by name, by place, and by looking for them.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::env;
