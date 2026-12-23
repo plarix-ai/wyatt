@@ -26,7 +26,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Protection depends on what the agent's hooks allow.** Wyatt sees only the tool calls the agent sends to it. Claude Code is the full integration. A program without hooks can only be given `wyatt exec`, which hides known secret places and the paths you name, and can cut the network, with no labels and no tool checks.
 
-**Only tool calls go through the hook.** Commands you type yourself, other hooks, MCP server processes and plugins run with your access. Wyatt decides whether the model may call an MCP tool; it does not sandbox the server behind it.
+**Only tool calls go through the hook.** Other hooks, MCP server processes and plugins run with your access, and so does what you type in your own terminal. A command you type into Claude Code with `!` is sandboxed, because the model reads its output: do logins such as `gh auth login` in a separate terminal. Wyatt decides whether the model may call an MCP tool; it does not sandbox the server behind it.
 
 ## Claude Code
 
@@ -35,6 +35,8 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 **A project can change the shell prefix.** Wyatt sets `CLAUDE_CODE_SHELL_PREFIX` in your settings so that every shell line is checked again after all hooks. A repository's own `.claude/settings.json` can set another prefix, which replaces it. `wyatt init claude --managed` closes this. `wyatt scan` reports a missing prefix.
 
 **A second hook can replace what Wyatt cleaned.** If another hook returns `updatedToolOutput` for a Read or an MCP call, its text can replace the output Wyatt cleaned. Shell output is not affected: it is cleaned inside the sandbox.
+
+**The shape of a shell line is not documented.** Wyatt reads the line Claude Code builds for a command. If a new version builds it differently, Wyatt refuses the command and names the version, until Wyatt is updated.
 
 **Needs Claude Code 2.1.295 or later.** A hook that crashes or times out blocks the tool only when `onFailure: "block"` is honoured. Older versions ignore it and run the tool.
 
