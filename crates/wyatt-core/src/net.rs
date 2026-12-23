@@ -1,11 +1,11 @@
-//! URL parsing for `url` arguments and address classes for egress checks.
+//! URL parsing for rules that read `args.url.host` and friends.
 //!
 //! The parser is strict on purpose. It accepts http and https only, and it
 //! rejects user info (`https://good.com@evil.com`), backslashes, control
 //! characters and percent-encoded hosts, which are the usual ways to make two
 //! parsers disagree about where a request goes.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Url {
@@ -65,16 +65,12 @@ impl Url {
         };
         let tail = tail.split('#').next().unwrap_or("");
         let target = if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") };
+        let target = fold_dots(&target)?;
         Ok(Url { scheme, host, port, target })
     }
 
     pub fn default_port(&self) -> bool {
         matches!((self.scheme.as_str(), self.port), ("http", 80) | ("https", 443))
-    }
-
-    /// Host without IPv6 brackets, as a resolver expects it.
-    pub fn bare_host(&self) -> &str {
-        self.host.trim_start_matches('[').trim_end_matches(']')
     }
 }
 
@@ -88,48 +84,31 @@ impl std::fmt::Display for Url {
     }
 }
 
-/// False for loopback, private, link-local (cloud metadata lives at
-/// 169.254.169.254), CGNAT, multicast, documentation and other special ranges.
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_v4(v4);
+/// Folds `.` and `..` segments, also percent-encoded, so a rule sees the path
+/// a server will serve. Encoded separators are refused.
+fn fold_dots(target: &str) -> Result<String, String> {
+    let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || path.contains('\\') {
+        return Err("path holds an encoded slash or a backslash".into());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut slash = false;
+    for part in path.split('/').skip(1) {
+        slash = true;
+        match part.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {}
+            ".." => {
+                parts.pop();
             }
-            let s = v6.segments();
-            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-                // NAT64 well-known prefix: judge the embedded IPv4 address.
-                let o = v6.octets();
-                return is_public_v4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            _ => {
+                parts.push(part);
+                slash = false;
             }
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // unique local
-                || (s[0] & 0xffc0) == 0xfe80 // link local
-                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-                || s[0] == 0x2002 // 6to4 can wrap private IPv4
-                || (s[0] == 0x2001 && s[1] == 0)) // Teredo
         }
     }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..32).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224)
+    let end = if slash && !parts.is_empty() { "/" } else { "" };
+    Ok(format!("/{}{end}{query}", parts.join("/")))
 }
 
 #[cfg(test)]
@@ -143,7 +122,7 @@ mod tests {
         assert_eq!(u.port, 443);
         assert_eq!(u.to_string(), "https://api.example.com/v1/x?q=1");
         let u = Url::parse("http://[::1]:8080").unwrap();
-        assert_eq!((u.bare_host(), u.port, u.target.as_str()), ("::1", 8080, "/"));
+        assert_eq!((u.host.as_str(), u.port, u.target.as_str()), ("[::1]", 8080, "/"));
     }
 
     #[test]
@@ -164,25 +143,12 @@ mod tests {
     }
 
     #[test]
-    fn classifies_addresses() {
-        for private in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "::1",
-            "fe80::1",
-            "fd00::1",
-            "::ffff:127.0.0.1",
-            "64:ff9b::a9fe:a9fe",
-        ] {
-            assert!(!is_public(private.parse().unwrap()), "{private}");
-        }
-        for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "172.32.0.1"] {
-            assert!(is_public(public.parse().unwrap()), "{public}");
-        }
+    fn dot_segments_cannot_steer_a_path_rule() {
+        let target = |s: &str| Url::parse(s).map(|u| u.target);
+        assert_eq!(target("https://h/a/x/../b?q=/..").unwrap(), "/a/b?q=/..");
+        assert_eq!(target("https://h/a/%2E%2e/b/./c/").unwrap(), "/b/c/");
+        assert_eq!(target("https://h/a/..").unwrap(), "/");
+        assert!(target("https://h/a%2f..%2Fb").is_err());
+        assert!(target("https://h/a%5c..").is_err());
     }
 }

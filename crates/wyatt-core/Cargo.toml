@@ -1,6 +1,6 @@
 [package]
 name = "wyatt-core"
-description = "Policy model and decision engine for the Wyatt agent reference monitor"
+description = "Extra policy rules and secret redaction for Wyatt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

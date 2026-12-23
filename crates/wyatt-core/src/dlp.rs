@@ -5,6 +5,9 @@
 //! whose key names a secret. Where a detector has a capture group, only the
 //! group is replaced, so `password: hunter2` becomes `password: [REDACTED:...]`
 //! and the model still sees which field was there.
+//!
+//! Values the caller already knows are secret (from an env file) are matched
+//! exactly, also base64, hex, URL-encoded and reversed. See `with_values`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -25,6 +28,38 @@ struct Detector {
 #[derive(Debug, Clone, Default)]
 pub struct Dlp {
     detectors: Vec<Detector>,
+    /// Longest first, so a whole encoding goes before a part of it.
+    values: Vec<Known>,
+}
+
+/// One written form of a secret value.
+#[derive(Debug, Clone)]
+struct Known {
+    text: String,
+    /// High-confidence detectors the value itself matches, so that a provider
+    /// token keeps its name when it is also a known value.
+    also: Vec<String>,
+}
+
+const ENV_VALUE: &str = "env_value";
+/// Shorter values are too often ordinary text.
+const MIN_VALUE: usize = 6;
+
+/// True for detectors that are all but never wrong: fixed-format provider
+/// tokens and private keys.
+pub fn is_high_confidence(name: &str) -> bool {
+    matches!(
+        name,
+        "private_key"
+            | "aws_access_key"
+            | "github_token"
+            | "gitlab_token"
+            | "slack_token"
+            | "anthropic_key"
+            | "openai_key"
+            | "stripe_key"
+            | "google_api_key"
+    )
 }
 
 pub type Findings = BTreeMap<String, usize>;
@@ -32,7 +67,8 @@ pub type Findings = BTreeMap<String, usize>;
 const BUILTIN: &[(&str, &str, usize)] = &[
     (
         "private_key",
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+        // The second branch is a key cut off before its END line.
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\s|\\n|[A-Za-z-]+:[^\n]*\n)*[A-Za-z0-9+/=]{16,}[A-Za-z0-9+/=\s\\]*)",
         0,
     ),
     ("aws_access_key", r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", 0),
@@ -48,10 +84,22 @@ const BUILTIN: &[(&str, &str, usize)] = &[
     ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", 0),
     ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}\b", 0),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", 0),
-    ("connection_string", r"\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@]+:([^\s@/]+)@", 1),
+    // A password may hold `/` only if what precedes it is not a port number.
+    (
+        "connection_string",
+        r#"(?i)\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@"']*:([^\s/"']+|[^\s/"']*[^\s/"'0-9][^\s/"']*/[^\s"']+)@"#,
+        1,
+    ),
+    ("bearer_token", r"(?i)\bbearer[ \t]+([A-Za-z0-9._~+/=-]{20,})", 1),
+    // A password of several words, alone on its line.
     (
         "secret_assignment",
-        r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret(?:[_-][a-z0-9_-]*)?|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)\b["']?\s*[:=]\s*("[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;]{3,})"#,
+        r#"(?im)^[ \t-]*(?:export[ \t]+)?[a-z0-9_.-]*(?:passwords?|passwd|passphrase)[ \t]*[:=][ \t]*([^\s"'=(){}\[\]<>$]+(?:[ \t]+[^\s"'=(){}\[\]<>$]+)+)[ \t\r]*$"#,
+        1,
+    ),
+    (
+        "secret_assignment",
+        r#"(?i)(?:(?:\b|_)(?:passwords?|passwd|passphrase|secret(?:[_-][a-z0-9_-]*)?|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|_pwd|(?-i:_TOKEN))\b["']?\s*[:=]\s*("[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;](?:;?[^\s"',;]){2,})"#,
         1,
     ),
     ("card_number", r"\b(?:\d[ -]?){12,18}\d\b", 0),
@@ -92,22 +140,45 @@ impl Dlp {
             let group = usize::from(re.captures_len() > 1);
             detectors.push(Detector { name: name.clone(), re, group, luhn: false });
         }
-        Ok(Dlp { detectors })
+        Ok(Dlp { detectors, values: Vec::new() })
     }
 
     pub fn is_empty(&self) -> bool {
         self.detectors.is_empty()
     }
 
+    /// Also redacts these exact values, as `env_value`.
+    pub fn with_values(mut self, values: Vec<String>) -> Dlp {
+        for v in values.iter().filter(|v| v.chars().count() >= MIN_VALUE) {
+            let mut hits = Findings::new();
+            self.redact_str(v, &mut hits);
+            let also: Vec<String> = hits.into_keys().filter(|n| is_high_confidence(n)).collect();
+            self.values.extend(forms(v).into_iter().map(|text| Known { text, also: also.clone() }));
+        }
+        self.values.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then_with(|| a.text.cmp(&b.text)));
+        self.values.dedup_by(|a, b| a.text == b.text);
+        self
+    }
+
     pub fn redact_str<'a>(&self, input: &'a str, found: &mut Findings) -> Cow<'a, str> {
         let mut text = Cow::Borrowed(input);
+        // Before the detectors: one of them could cut a known value in half.
+        for k in &self.values {
+            let hits = text.matches(k.text.as_str()).count();
+            if hits > 0 {
+                text = Cow::Owned(text.replace(k.text.as_str(), "[REDACTED:env_value]"));
+                for name in std::iter::once(ENV_VALUE).chain(k.also.iter().map(String::as_str)) {
+                    *found.entry(name.to_string()).or_default() += hits;
+                }
+            }
+        }
         for d in &self.detectors {
             let mut out = String::new();
             let mut last = 0;
             let mut hits = 0;
             for caps in d.re.captures_iter(&text) {
                 let Some(m) = caps.get(d.group) else { continue };
-                if d.luhn && !luhn(m.as_str()) {
+                if (d.luhn && !luhn(m.as_str())) || (d.name == "secret_assignment" && is_code(m.as_str())) {
                     continue;
                 }
                 out.push_str(&text[last..m.start()]);
@@ -145,6 +216,57 @@ impl Dlp {
             _ => {}
         }
     }
+}
+
+fn base64(data: &[u8], last_two: &[u8; 2]) -> String {
+    let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            let six = (n >> (18 - 6 * i)) as usize & 63;
+            out.push(char::from(if six < 62 { abc[six] } else { last_two[six - 62] }));
+        }
+    }
+    out
+}
+
+fn percent(v: &str, space: &str, upper: bool) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(b).to_string(),
+            b' ' => space.to_string(),
+            b if upper => format!("%{b:02X}"),
+            b => format!("%{b:02x}"),
+        })
+        .collect()
+}
+
+/// Every form of a value that is searched for.
+fn forms(v: &str) -> Vec<String> {
+    let mut out = vec![v.to_string(), v.chars().rev().collect(), hex::encode(v), hex::encode_upper(v)];
+    for (space, upper) in [("%20", true), ("%20", false), ("+", true), ("+", false)] {
+        out.push(percent(v, space, upper));
+    }
+    for abc in [b"+/", b"-_"] {
+        let whole = base64(v.as_bytes(), abc);
+        let pad = "=".repeat((4 - whole.len() % 4) % 4);
+        out.push(whole + &pad);
+        // Inside a longer encoding the value starts at any of three offsets.
+        // Keep the characters that depend on the value alone.
+        for offset in 0..3 {
+            let data = [&[0u8; 2][..offset], v.as_bytes()].concat();
+            let (from, to) = ((offset * 8).div_ceil(6), data.len() * 8 / 6);
+            out.push(base64(&data, abc)[from..to].to_string());
+        }
+    }
+    out
+}
+
+/// `os.environ["X"]` and `read_password()` name a secret, they are not one.
+fn is_code(v: &str) -> bool {
+    let rest = v.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    rest.len() < v.len() && rest.starts_with(['(', '['])
 }
 
 fn luhn(s: &str) -> bool {
@@ -226,5 +348,89 @@ mod tests {
     #[test]
     fn unknown_detector_is_an_error() {
         assert!(Dlp::new(Some(&["nope".to_string()]), &[]).is_err());
+    }
+
+    #[test]
+    fn connection_strings_in_every_shape() {
+        for (input, secret) in [
+            ("redis://:pw12345@h/0", "pw12345"),
+            ("POSTGRES://app:pa55word@db/x", "pa55word"),
+            ("postgres://app:pa/ss@db/x", "pa/ss"),
+            ("postgres://app:p@ss@db/x", "p@ss"),
+        ] {
+            assert_eq!(red(input).0, input.replace(secret, "[REDACTED:connection_string]"));
+        }
+        assert_eq!(red("http://localhost:3000/a@b").0, "http://localhost:3000/a@b");
+    }
+
+    #[test]
+    fn a_private_key_cut_short_is_still_redacted() {
+        let (out, _) = red("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\nabcdefghijkl");
+        assert!(out.contains("[REDACTED:private_key]") && !out.contains("MIIEvQ"), "{out}");
+    }
+
+    #[test]
+    fn assignments_in_every_shape() {
+        for (input, leak) in [
+            ("passwords: hunter2hunter2", "hunter2"),
+            ("api_token: abcdef123456", "abcdef"),
+            ("Authorization: Bearer abcdefghijklmnop1234567890", "abcdefgh"),
+            ("password=ab;cdef-leaks", "cdef"),
+            ("password: correct horse battery staple", "staple"),
+        ] {
+            let out = red(input).0;
+            assert!(!out.contains(leak), "{input} -> {out}");
+        }
+        for fine in ["password = os.environ[\"X\"]", "max_tokens: 4096", "PWD=/home/user/project"] {
+            assert_eq!(red(fine).0, fine);
+        }
+    }
+
+    #[test]
+    fn known_values_in_every_form() {
+        // Fake, with characters that URL and base64 encodings change.
+        let value = "Zq7 pa/ss+w?rd&9~x>";
+        let d = all().with_values(vec![value.to_string(), "short".to_string()]);
+        let b64 = |s: &str| base64(s.as_bytes(), b"+/");
+        let forms = [
+            value.to_string(),
+            value.chars().rev().collect(),
+            hex::encode(value),
+            hex::encode_upper(value),
+            percent(value, "%20", true),
+            percent(value, "+", false),
+            b64(value),
+            b64(&format!("{value}\n")),
+            b64(&format!("K={value}\n")),
+            b64(&format!("KE={value}")),
+            base64(value.as_bytes(), b"-_"),
+        ];
+        for form in forms {
+            let mut f = Findings::new();
+            let out = d.redact_str(&format!("a {form} z"), &mut f).into_owned();
+            assert!(out.contains("[REDACTED:env_value]"), "{form} -> {out}");
+            assert_eq!(f["env_value"], 1, "{form}");
+            assert!(out.len() < "a [REDACTED:env_value] z".len() + 8, "{form} -> {out}");
+        }
+        assert_eq!(d.redact_str("short", &mut Findings::new()), "short");
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b"foobar", b"+/"), "Zm9vYmFy");
+        assert_eq!(base64(b"fo", b"+/"), "Zm8");
+        assert_eq!(base64(&[0xfb, 0xff], b"+/"), "+/8");
+    }
+
+    #[test]
+    fn a_known_token_keeps_its_high_confidence_name() {
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let mut f = Findings::new();
+        let d = all().with_values(vec![token.clone()]);
+        assert_eq!(d.redact_str(&token, &mut f), "[REDACTED:env_value]");
+        assert!(f.keys().any(|n| is_high_confidence(n)), "{f:?}");
+        for low in ["env_value", "secret_assignment", "card_number", "jwt", "connection_string", "bearer_token"] {
+            assert!(!is_high_confidence(low));
+        }
     }
 }
