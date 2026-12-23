@@ -894,7 +894,8 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
 
     #[test]
     fn without_an_overlay_the_project_is_read_only() {
-        let h = Home::new("fallback");
+        // Not under /tmp: the rule for the private temp directory covers what is in it.
+        let h = Home::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "fallback");
         if !namespaces_nest(&h) {
             return;
         }
@@ -903,8 +904,8 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
         }
         // An overlay cannot be the upper layer of another one.
         let script = format!(
-            "mount -t overlay o -o lowerdir={0}/l,upperdir={0}/u,workdir={0}/w,userxattr {0}/merged && mkdir {0}/merged/s &&
-             exec {1} exec --write {0}/proj --hide {0}/proj/.env --scratch {0}/merged/s -- bash -c 'echo x > new; echo y > /tmp/wyatt-y && cat src/main.rs .env'",
+            "mkfifo {0}/proj/pipe && mount -t overlay o -o lowerdir={0}/l,upperdir={0}/u,workdir={0}/w,userxattr {0}/merged && mkdir {0}/merged/s &&
+             exec {1} exec --write {0}/proj --hide {0}/proj/.env --scratch {0}/merged/s -- bash -c 'echo x > new; echo y > /tmp/wyatt-y && cat src/main.rs .env; exec 3<>pipe && echo PIPE-OPEN'",
             h.0.display(),
             env!("CARGO_BIN_EXE_wyatt")
         );
@@ -912,6 +913,9 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
         let t = held(&o);
         assert!(t.contains("read-only for this command") && t.contains("fn main"), "{t}");
         assert!(t.contains("new: Read-only file system"), "{t}");
+        // Writing to a pipe works on a read-only mount and would reach whoever
+        // reads it outside.
+        assert!(!t.contains("PIPE-OPEN"), "{t}");
         assert!(!h.path("proj/new").exists() && !Path::new("/tmp/wyatt-y").exists());
     }
 
