@@ -2,7 +2,7 @@
 
 Wyatt lets a developer run a coding agent on auto-approve. It makes sure the agent cannot leak secrets, in this session or the next one.
 
-There is no daemon. Claude Code starts `wyatt hook claude-code` for each event. The hook reads its state, decides, writes a signed record and exits.
+Nothing runs in the background. Claude Code starts `wyatt hook claude-code` for each event. The hook reads its state, decides, writes a signed record and exits.
 
 ## Threat model
 

@@ -1,0 +1,12 @@
+name: Something got through (no details here)
+description: Ask for a private contact to report a security hole
+labels: [security]
+body:
+  - type: markdown
+    attributes:
+      value: Do not describe the hole here, this issue is public. Say only that you found one, and we will arrange a private channel.
+  - type: input
+    attributes:
+      label: How to reach you
+    validations:
+      required: true
