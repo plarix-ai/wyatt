@@ -419,3 +419,46 @@ fn thousands_of_private_files() {
     assert_eq!(w.out("cat many/client-2999.csv | wc -l; echo ok > done.txt"), "[[RESULT_1]]\n");
     assert_eq!(w.read("done.txt"), "ok\n");
 }
+
+const LETTER: &str = "Dear team,\n\
+    Ravi O'Pamiriw paid 98640.54 on 2026-12-13. Ask Emre Müller-Disulix or 王刚娟,\n\
+    and tell Zemebiw that the invoice is due on Monday.\n";
+
+#[test]
+fn a_name_and_an_amount_in_free_text_are_labeled() {
+    let w = World::new("free");
+    w.write("config/config.yaml", "private: [clients.csv, letter.txt]\n");
+    w.write("home/proj/letter.txt", LETTER);
+    let shown = w.out("cat letter.txt");
+    for value in ["Ravi", "Pamiriw", "98640", "2026", "Emre", "Disulix", "王", "Zemebiw"] {
+        assert!(!shown.contains(value), "{value} in {shown}");
+    }
+    assert!(
+        shown.starts_with("Dear team,\n[[NAME_1]] paid [[NUMBER_1]] on [[NUMBER_2]]. Ask [[NAME_2]] or [[NAME_3]],\n"),
+        "{shown}"
+    );
+    assert!(shown.ends_with("and tell [[NAME_4]] that the invoice is due on Monday.\n"), "{shown}");
+    // The same name has the same label when a command prints it by itself.
+    assert_eq!(w.out("grep -o 'Zemebiw' letter.txt"), "[[NAME_4]]\n");
+}
+
+#[test]
+fn a_file_the_model_could_read_whole_stays_public() {
+    let w = World::new("public");
+    w.write("config/config.yaml", "private: [clients.csv, 'data/*.txt']\n");
+    fs::create_dir(w.path("home/proj/data")).unwrap();
+    w.write("home/proj/data/members.txt", "Ravi|Zemebiw|12\nOren|Talbrook|7\n");
+    w.write("home/proj/count.awk", "BEGIN { FS = \",\" }\n{ n[$1]++ }\nEND { for (k in n) print k, n[k] }\n");
+    let shown = w.out("sed -i 's/FS = \",\"/FS = \"|\"/' count.awk && awk -f count.awk data/members.txt");
+    hidden(&shown);
+    assert!(!shown.contains("Ravi") && shown.contains("[[NAME_"), "{shown}");
+    // A later command that does not name a private file can read and commit it.
+    let o = w.bash("cat count.awk && git init -q && git add count.awk");
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("FS = \"|\""), "{}", text(&o));
+    // Control: what is made from the private file is hidden.
+    w.out("sort clients.csv > sorted.txt");
+    let shown = w.out("cat sorted.txt");
+    hidden(&shown);
+    assert!(shown.contains("[[NAME_"), "{shown}");
+}
