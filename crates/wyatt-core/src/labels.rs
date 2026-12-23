@@ -5,11 +5,13 @@
 //! Masking never guesses which files are private: a person names them.
 //!
 //! What stays visible on purpose: column names, JSON keys, punctuation, and the
-//! wording of a private text.
+//! common words of a private text. Every other word and number of it is labeled,
+//! so a name nobody listed does not get through.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use aho_corasick::AhoCorasick;
@@ -17,8 +19,13 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::words;
+
 /// The kind of a value a command worked out, such as a sum.
 pub const RESULT: &str = "RESULT";
+const NAME: &str = "NAME";
+const NUMBER: &str = "NUMBER";
+const WORD: &str = "WORD";
 /// Shorter values are ordinary text outside a command that reads private files.
 const MIN_OUTSIDE: usize = 6;
 const MIN_IN_TEXT: usize = 4;
@@ -30,6 +37,8 @@ fn re(pattern: &str) -> Regex {
 
 static LABEL: LazyLock<Regex> = LazyLock::new(|| re(r"\[\[([A-Z][A-Z0-9_]*_[0-9]+)\]\]"));
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"\d+(?:[.,]\d+)*|[\p{L}\p{M}\p{N}_]+"));
+/// A word, or a number with its decimals, separators and date or time parts.
+static PIECE: LazyLock<Regex> = LazyLock::new(|| re(r"\d+(?:[.,/:-]\d+)*|[\p{L}\p{M}]+"));
 /// Values with a shape of their own. Only used in a private text.
 static SHAPES: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     vec![
@@ -376,7 +385,7 @@ impl Masker {
     /// encoded is hidden too.
     pub fn mask_output(&self, vault: &mut Vault, text: &str, form: Form, seen: &Seen) -> String {
         let known = match form {
-            Form::Text => self.text(vault, text),
+            Form::Text => self.text(vault, text, seen),
             Form::Table => self.replace(vault, text, Reach::PrivateTable).into_owned(),
         };
         outside_labels(vault, &known, |vault, part, out| {
@@ -404,15 +413,13 @@ impl Masker {
         })
     }
 
-    /// The wording of a private text with every known and shaped value labeled.
-    pub fn text(&self, vault: &mut Vault, text: &str) -> String {
-        let mut out = self.replace(vault, text, Reach::PrivateText).into_owned();
-        for (kind, shape) in SHAPES.iter() {
-            out = outside_labels(vault, &out, |vault, part, out| {
-                out.push_str(&shape.replace_all(part, |c: &Captures| vault.label(kind, &c[0])));
-            });
-        }
-        out
+    /// A private text as the model may read it: its common words and the words it
+    /// already knows from `seen`. Known values, shapes such as an address, every
+    /// name nobody listed and every number of two digits or more are labeled.
+    pub fn text(&self, vault: &mut Vault, text: &str, seen: &Seen) -> String {
+        outside_labels(vault, text, |vault, part, out| {
+            put_labels(vault, part, self.hidden(part, seen), out);
+        })
     }
 
     fn replace<'a>(&self, vault: &mut Vault, text: &'a str, place: Reach) -> Cow<'a, str> {
@@ -420,22 +427,89 @@ impl Masker {
             return Cow::Borrowed(text);
         }
         Cow::Owned(outside_labels(vault, text, |vault, part, out| {
-            let mut from = 0;
-            for (start, end, kind) in self.hits(part, place) {
-                out.push_str(&part[from..start]);
-                // The text as it is here, so that it comes back exactly.
-                out.push_str(&vault.label(kind, &part[start..end]));
-                from = end;
-            }
-            out.push_str(&part[from..]);
+            put_labels(vault, part, self.hits(part, place), out);
         }))
+    }
+
+    /// Start, end and kind of what a private text may not show.
+    fn hidden<'a>(&'a self, text: &str, seen: &Seen) -> Vec<Span<'a>> {
+        // Each with whether it joins the words next to it into one name.
+        let mut found = Vec::new();
+        let mut from = 0;
+        let end_of_text = (text.len(), text.len(), ("", false));
+        let known = self.hits(text, Reach::PrivateText).into_iter();
+        for (start, end, kind) in known.map(|(s, e, k)| (s, e, (k, is_nameish(&text[s..e])))).chain([end_of_text]) {
+            self.unlisted(text, from..start, seen, &mut found);
+            found.push((start, end, kind));
+            from = end;
+        }
+        found.retain(|&(start, end, _)| start < end);
+        let mut names: Vec<Span> = Vec::new();
+        let mut before = false;
+        for (start, end, (kind, joins)) in found {
+            match names.last_mut() {
+                Some(last) if joins && before && matches!(&text[last.1..start], "" | " " | "'" | "’" | "-") => {
+                    last.1 = end;
+                    // A known part gives the whole run its kind.
+                    if last.2 == NAME {
+                        last.2 = kind;
+                    }
+                }
+                _ => names.push((start, end, kind)),
+            }
+            before = joins;
+        }
+        names
+    }
+
+    /// What of `text[range]`, between known values, the model may not see: a
+    /// shaped value, a number or a word nobody knows.
+    fn unlisted<'a>(&'a self, text: &str, range: Range<usize>, seen: &Seen, found: &mut Vec<Hidden<'a>>) {
+        let shaped = SHAPES.iter().flat_map(|(kind, shape)| {
+            shape
+                .find_iter(&text[range.clone()])
+                .map(|m| (range.start + m.start(), range.start + m.end(), (*kind, false)))
+        });
+        let mut from = range.start;
+        for (start, end, kind) in disjoint(shaped.collect()).into_iter().chain([(range.end, range.end, ("", false))]) {
+            for piece in PIECE.find_iter(&text[from..start]) {
+                let (at, to) = (from + piece.start(), from + piece.end());
+                found.extend(self.unknown(text, at, to, seen).map(|kind| (at, to, kind)));
+            }
+            found.push((start, end, kind));
+            from = end;
+        }
+    }
+
+    /// The kind of label for the word or number `text[start..end]` and whether it
+    /// joins the words next to it, unless the model may see it.
+    fn unknown(&self, text: &str, start: usize, end: usize, seen: &Seen) -> Option<(&'static str, bool)> {
+        let piece = &text[start..end];
+        if piece.starts_with(char::is_numeric) {
+            let digits = piece.chars().filter(|c| c.is_numeric()).count();
+            return (digits >= 2 && !seen.knows(piece)).then_some((NUMBER, false));
+        }
+        let lower = piece.to_lowercase();
+        // The end of a word the model can read: "n't", "'s".
+        let ending = ["s", "t", "d", "m", "ll", "re", "ve"].contains(&lower.as_str())
+            && text[..start].strip_suffix(['\'', '’']).is_some_and(|rest| rest.ends_with(char::is_alphabetic));
+        // A word with a digit stuck to it is not an English word, and once the number
+        // is a label a known value next to it would be found only the second time.
+        let glued = text[..start].ends_with(char::is_numeric) || text[end..].starts_with(char::is_numeric);
+        let common = piece.is_ascii() && words::is_word(&lower) && (piece == lower || !words::is_name(&lower));
+        let column = lower.chars().nth(1).is_some() && self.columns.contains(&lower);
+        if !glued && (ending || common || column || seen.knows(&lower)) {
+            return None;
+        }
+        let name = is_nameish(piece);
+        Some((if name { NAME } else { WORD }, name))
     }
 
     /// Start, end and kind of each value of `text` to label, the longest first.
     fn hits(&self, text: &str, place: Reach) -> Vec<(usize, usize, &str)> {
         // Every match is looked at: a long one that is part of another word
         // must not hide a shorter one that stands alone.
-        let mut hits: Vec<_> =
+        let hits: Vec<_> =
             self.finder
                 .find_overlapping_iter(&fold(text))
                 .filter_map(|m| {
@@ -444,17 +518,45 @@ impl Masker {
                         .then_some((m.start(), m.end(), kind.as_str()))
                 })
                 .collect();
-        hits.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
-        let mut from = 0;
-        hits.retain(|&(start, end, _)| {
-            let free = start >= from;
-            if free {
-                from = end;
-            }
-            free
-        });
-        hits
+        disjoint(hits)
     }
+}
+
+/// A place in a text and the kind of label it gets.
+type Span<'a> = (usize, usize, &'a str);
+/// A span with whether it joins the words next to it into one name.
+type Hidden<'a> = (usize, usize, (&'a str, bool));
+
+/// Of the spans that overlap, keeps the longest one at the earliest start.
+fn disjoint<T>(mut spans: Vec<(usize, usize, T)>) -> Vec<(usize, usize, T)> {
+    spans.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
+    let mut from = 0;
+    spans.retain(|&(start, end, _)| {
+        let free = start >= from;
+        if free {
+            from = end;
+        }
+        free
+    });
+    spans
+}
+
+/// Puts a label of the vault in place of each span of `part`.
+fn put_labels(vault: &mut Vault, part: &str, spans: Vec<Span>, out: &mut String) {
+    let mut from = 0;
+    for (start, end, kind) in spans {
+        out.push_str(&part[from..start]);
+        // The text as it is here, so that it comes back exactly.
+        out.push_str(&vault.label(kind, &part[start..end]));
+        from = end;
+    }
+    out.push_str(&part[from..]);
+}
+
+/// Whether a word starts with a capital or has a letter outside ASCII: it may be
+/// a name, and a name has several words.
+fn is_nameish(word: &str) -> bool {
+    word.starts_with(char::is_uppercase) || !word.is_ascii()
 }
 
 /// A value of several words or with a digit or `@` in it is no ordinary word.
@@ -511,6 +613,14 @@ impl Seen {
     /// text after [`Masker::text`].
     pub fn text(&mut self, text: &str) {
         self.text.extend(words(text));
+    }
+
+    /// Whether the model knows `word`, in lower case. A single character spells
+    /// anything, so naming it in the command does not make it known.
+    fn knows(&self, word: &str) -> bool {
+        PROGRAM.contains(word)
+            || self.text.contains(word)
+            || (word.chars().nth(1).is_some() && self.command.contains(word))
     }
 }
 
@@ -579,13 +689,95 @@ mod tests {
     fn a_text_keeps_its_wording() {
         let (m, mut v) = setup();
         let letter = "Dear Ms Vexley, MARTA VEXLEY owes 92.10. Write to kim@corp.example or +49 170 1234567.";
-        let out = m.text(&mut v, letter);
+        let out = m.text(&mut v, letter, &Seen::default());
         assert_eq!(out, "Dear Ms [[NAME_1]], [[NAME_2]] owes [[BALANCE_1]]. Write to [[EMAIL_1]] or [[PHONE_1]].");
         assert_eq!(v.reveal(&out, as_is), letter);
         let mut seen = Seen::default();
         seen.text(&out);
         assert_eq!(m.mask_output(&mut v, letter, Form::Text, &seen), out);
-        assert_eq!(m.mask_output(&mut v, "yelxeV", Form::Text, &seen), "[[RESULT_1]]");
+        assert_eq!(m.mask_output(&mut v, "yelxeV", Form::Text, &seen), "[[WORD_1]]");
+    }
+
+    fn private_text(table: &str, command: &str, text: &str) -> (String, Vault) {
+        let mut cells = Cells::default();
+        cells.read("c.csv", table);
+        let mut vault = Vault::default();
+        let masker = Masker::new(&cells, &vault);
+        let mut seen = Seen::default();
+        seen.command(command);
+        let out = masker.text(&mut vault, text, &seen);
+        assert_eq!(vault.reveal(&out, as_is), text);
+        (out, vault)
+    }
+
+    #[test]
+    fn a_name_and_an_amount_nobody_listed_are_labeled() {
+        let (out, _) =
+            private_text(TABLE, "cat letter.txt", "Ravi O'Pamiriw owed 98640.54 to Oren Zemebiw and 王刚娟.");
+        assert_eq!(out, "[[NAME_1]] owed [[NUMBER_1]] to [[NAME_2]] and [[NAME_3]].");
+        // The same name twice is the same label.
+        let (out, _) = private_text("", "cat a.txt", "Zemebiw met Zemebiw, zemebiw not.");
+        assert_eq!(out, "[[NAME_1]] met [[NAME_1]], [[WORD_1]] not.");
+    }
+
+    #[test]
+    fn neighbouring_name_words_are_one_value() {
+        let (out, v) =
+            private_text("id,name\n1,Emre Müller-Disulix\n", "cat a.txt", "Dear Emre Müller-Disulix, hello.");
+        assert_eq!(out, "Dear [[NAME_1]], hello.");
+        let (again, w) = private_text("", "cat a.txt", "Dear Emre Müller-Disulix, hello.");
+        assert_eq!(again, out);
+        assert_eq!(v.reveal("[[NAME_1]]", as_is), w.reveal("[[NAME_1]]", as_is));
+        // A word of the table inside a run labels the whole run.
+        let (out, _) =
+            private_text(TABLE, "cat a.txt", "Oren Zemebiw-Xyl signed. Oren's note. Then Oren Talbrook left.");
+        assert_eq!(out, "[[NAME_1]] signed. [[NAME_2]]'s note. Then [[NAME_3]] left.");
+        // A common word between two names ends the run.
+        let (out, _) = private_text("", "cat a.txt", "Zemebiw and Qorvix, Uvlon  Pelx");
+        assert_eq!(out, "[[NAME_1]] and [[NAME_2]], [[NAME_3]]  [[NAME_4]]");
+    }
+
+    #[test]
+    fn numbers_are_one_value_and_a_digit_stays() {
+        let (out, _) =
+            private_text("", "cat a.txt", "On 2026-12-13 at 12:30 she paid 1,840.50 or 1.840,50 for 5 items, 3.5 kg.");
+        assert_eq!(
+            out,
+            "On [[NUMBER_1]] at [[NUMBER_2]] she paid [[NUMBER_3]] or [[NUMBER_4]] for 5 items, [[NUMBER_5]] [[WORD_1]]."
+        );
+    }
+
+    #[test]
+    fn a_capital_hides_a_word_that_is_a_name() {
+        let (out, _) =
+            private_text("", "cat a.txt", "I will go. Will is here. Mark the page. On Monday, in May. grace");
+        assert_eq!(out, "I will go. [[NAME_1]] is here. [[NAME_2]] the page. On Monday, in May. grace");
+        let (out, _) =
+            private_text("", "cat a.txt", "WILL we? The MEETING is NOW. Müller said it's fine, don't worry.");
+        assert_eq!(out, "[[NAME_1]] we? The MEETING is NOW. [[NAME_2]] said it's fine, don't worry.");
+    }
+
+    #[test]
+    fn what_the_model_already_knows_stays_visible() {
+        let (out, _) = private_text("", "python3 count.py Zemebiw", "Zemebiw and Qorvix, total 12");
+        assert_eq!(out, "Zemebiw and [[NAME_1]], total [[NUMBER_1]]");
+        let (m, mut v) = setup();
+        let mut seen = Seen::default();
+        seen.text("def Count(x): return 12 + Zemebiw");
+        assert_eq!(m.text(&mut v, "Count(x) Zemebiw 12 Qorvix y", &seen), "Count(x) Zemebiw 12 [[NAME_1]] [[WORD_1]]");
+    }
+
+    #[test]
+    fn an_ordinary_letter_stays_readable() {
+        let (out, _) = private_text(
+            "",
+            "cat a.txt",
+            "Dear team, thank you for your email. The invoice is due on Monday. Best regards, OK? Re: contract",
+        );
+        assert_eq!(
+            out,
+            "Dear team, thank you for your email. The invoice is due on Monday. Best regards, OK? Re: contract"
+        );
     }
 
     #[test]

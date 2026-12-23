@@ -382,7 +382,7 @@ pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow
         // Not text: then nothing of it is known and all output is hidden.
         let Ok(text) = String::from_utf8(fs::read(file)?) else { continue };
         if form(file) == Form::Text {
-            let wording = live.with(|v| masker.text(v, &text))?;
+            let wording = live.with(|v| masker.text(v, &text, &seen))?;
             seen.text(&wording);
         }
         // Labels for the whole file at once, so that printing it saves nothing.
