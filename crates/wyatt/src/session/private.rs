@@ -5,20 +5,22 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wyatt_core::labels::{self, Cells, Form, Masker, Seen, Vault};
 
-use super::line::{run_cleaned, script};
+use super::commit::Changes;
+use super::line::{Scratch, run_cleaned, script};
 use super::{Secrets, Turn, runs};
 use crate::audit::Audit;
 use crate::config::{self, Config};
-use crate::state::{self, Ledger, PRIVATE, PRIVATE_TABLE, Stamp, State};
+use crate::spec;
+use crate::state::{self, Ledger, PRIVATE, PRIVATE_TABLE, State};
 
 /// What the model is told when the project has private files.
 pub(super) const CONTEXT: &str = "Some files here are private: you see labels such as [[NAME_1]] in place of their \
@@ -31,7 +33,6 @@ pub(super) const CONTEXT: &str = "Some files here are private: you see labels su
 const MOST: u64 = 10 << 20;
 /// A file the model names is read to know its words, up to this size.
 const MOST_SHOWN: u64 = 1 << 20;
-const MOST_FILES: usize = 500_000;
 /// The formats whose cells are known.
 const TABLES: [&str; 5] = ["csv", "tsv", "json", "jsonl", "ndjson"];
 
@@ -167,6 +168,8 @@ struct Job {
     shown: Vec<PathBuf>,
     /// Where the command may write.
     roots: Vec<PathBuf>,
+    /// What it may not change below them: protected and hidden paths.
+    kept: Vec<PathBuf>,
 }
 
 impl Turn {
@@ -235,17 +238,20 @@ impl Turn {
         private: &Private,
         hidden: &[PathBuf],
         roots: Vec<PathBuf>,
-    ) -> anyhow::Result<String> {
+        protected: Vec<PathBuf>,
+    ) -> anyhow::Result<PathBuf> {
         cells(&private.files, named)?;
         let mut shown = Vec::new();
         config::walk(&self.project, &mut |path, is_dir| {
             let small = || fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MOST_SHOWN);
-            let public = !hidden.iter().any(|h| path.starts_with(h));
-            if !is_dir && public && names(command, path, &self.project, &self.ctx.cwd, &self.home) && small() {
+            let public = || !hidden.iter().any(|h| path.starts_with(h));
+            if !is_dir && names(command, path, &self.project, &self.ctx.cwd, &self.home) && public() && small() {
                 shown.push(path.to_path_buf());
             }
             true
         })?;
+        let mut kept = protected;
+        kept.extend(hidden.iter().filter(|h| !named.contains(h)).cloned());
         let job = Job {
             session: self.ctx.session_id.clone(),
             project: self.project.clone(),
@@ -254,139 +260,106 @@ impl Turn {
             named: named.to_vec(),
             shown,
             roots,
+            kept,
         };
-        Ok(serde_json::to_string(&job)?)
+        // A file, because thousands of private files do not fit in one argument.
+        let dir = self.state_dir.join("job");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        spec::remove_stale(&dir)?;
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow!("no random bytes: {e}"))?;
+        let file = dir.join(hex::encode(bytes));
+        let mut out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)?;
+        out.write_all(&serde_json::to_vec(&job)?)?;
+        Ok(file)
     }
 }
 
-/// Every file below the roots, without following links. A directory the command
-/// closed is opened again, or what it put there could not be hidden.
-fn snapshot(roots: &[PathBuf], skip: &Path) -> anyhow::Result<BTreeMap<PathBuf, Stamp>> {
-    let mut out = BTreeMap::new();
-    let mut todo = roots.to_vec();
-    let mut seen = 0;
-    while let Some(dir) = todo.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                    .with_context(|| format!("opening {}", dir.display()))?;
-                fs::read_dir(&dir)?
-            }
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => continue,
-            Err(e) => return Err(e).context(format!("listing {}", dir.display())),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            seen += 1;
-            if seen > MOST_FILES {
-                bail!("the project holds more than {MOST_FILES} files, too many to watch a private command");
-            }
-            // A background build may remove a file between the two calls.
-            let Ok(m) = fs::symlink_metadata(&path) else { continue };
-            if m.is_dir() && path != skip {
-                todo.push(path);
-            } else if m.is_file() {
-                out.insert(path, Stamp::of(&m));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Puts the values into a file, through a new file beside it.
-fn fill(path: &Path, vault: &Vault) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() {
-        return Ok(());
-    }
+/// Puts the values into a file of the upper layer. A new file replaces it, as
+/// another name of the same file may want the values written another way.
+fn fill(path: &Path, mode: u32, vault: &Vault) -> io::Result<()> {
     let Ok(text) = String::from_utf8(fs::read(path)?) else { return Ok(()) };
     if !vault.holds_label(&text) {
         return Ok(());
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let filled = vault.reveal(&text, labels::in_file(&name));
-    let new = path.with_file_name(format!(".wyatt-fill-{}", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-    let written = file
-        .write_all(filled.as_bytes())
-        .and_then(|()| file.set_permissions(meta.permissions()))
-        .and_then(|()| fs::rename(&new, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    written
+    let modified = fs::metadata(path)?.modified()?;
+    fs::remove_file(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    file.write_all(filled.as_bytes())?;
+    file.set_modified(modified)?;
+    file.set_permissions(fs::Permissions::from_mode(mode | 0o400))
 }
 
-/// Hides the files the command changed and fills in their labels. Stops the
-/// commands with network if there is a new private file they could read.
-fn settle(state_dir: &Path, job: &Job, before: &BTreeMap<PathBuf, Stamp>, table: bool) -> anyhow::Result<()> {
+/// Stops the session's commands that have the network.
+fn stop_networked(state: &State, state_dir: &Path, session: &str) -> anyhow::Result<()> {
+    let mut running = BTreeMap::new();
+    state.update_session(session, |s| running = std::mem::take(&mut s.runs))?;
+    let stopped = runs::stop(state_dir, &running)?;
+    if !stopped.is_empty() {
+        eprintln!(
+            "wyatt: stopped these commands, which had the network and could read the new private files: {}",
+            stopped.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Brings what the command wrote into the project. The private files are
+/// labelled, and whoever could read them stopped, before any of them is there.
+fn settle(state_dir: &Path, job: &Job, scratch: &Path, table: bool) -> anyhow::Result<()> {
     let state = State::open(state_dir)?;
-    let after = snapshot(&job.roots, &job.project.join(".git"))?;
+    let changes = Changes::read(scratch, &job.roots, &job.kept)?;
     let vault = state.vault(&job.project)?;
     // A text that was part of the command, the model wrote itself.
     let own = |path: &Path| {
         let text = fs::read(path).ok().and_then(|b| String::from_utf8(b).ok());
         text.is_some_and(|t| job.command.contains(t.strip_suffix('\n').unwrap_or(&t)) && !vault.holds_label(&t))
     };
-    let changed: Vec<&PathBuf> =
-        after.iter().filter(|(p, s)| before.get(*p) != Some(s) && !own(p)).map(|(p, _)| p).collect();
-    if changed.is_empty() {
-        return Ok(());
+    let private: Vec<_> = changes.files().filter(|f| !own(f.upper)).collect();
+    if private.is_empty() {
+        return Ok(changes.commit()?);
     }
     let reason = format!("written by a private command of session {}", job.session);
-    let mut new = false;
+    let label = |path: &Path, ledger: &mut Ledger| {
+        let entry = ledger.entry(path.to_string_lossy().into_owned()).or_default();
+        state::add(entry, PRIVATE, &reason);
+        if table {
+            state::add(entry, PRIVATE_TABLE, &reason);
+        }
+    };
+    // The names the files have on the way too: one is left if we are killed.
+    let mut passing = Vec::new();
     state.update_ledger(|ledger| {
-        for path in &changed {
-            let entry = ledger.entry(path.to_string_lossy().into_owned()).or_default();
-            new |= !entry.contains_key(PRIVATE) && !job.private.contains(path);
-            state::add(entry, PRIVATE, &reason);
-            if table {
-                state::add(entry, PRIVATE_TABLE, &reason);
+        for file in &private {
+            label(file.target, ledger);
+            if !ledger.contains_key(&*file.temporary.to_string_lossy()) {
+                label(&file.temporary, ledger);
+                passing.push(file.temporary.to_string_lossy().into_owned());
             }
         }
     })?;
     let audit = Audit::open(state_dir)?;
-    for path in &changed {
-        let record = json!({ "file": path, "label": PRIVATE, "reason": reason, "session": job.session });
+    for file in &private {
+        let record = json!({ "file": file.target, "label": PRIVATE, "reason": reason, "session": job.session });
         audit.append("label", record.as_object().cloned().unwrap_or_default())?;
     }
-    for path in &changed {
-        if let Err(e) = fill(path, &vault) {
-            eprintln!("wyatt: the labels in {} could not be filled in: {e}", path.display());
-        }
+    stop_networked(&state, state_dir, &job.session)?;
+    for file in &private {
+        fill(file.upper, file.mode, &vault).with_context(|| format!("filling in {}", file.target.display()))?;
     }
-    if new {
-        let mut running = BTreeMap::new();
-        state.update_session(&job.session, |s| running = std::mem::take(&mut s.runs))?;
-        let stopped = runs::stop(state_dir, &running)?;
-        if !stopped.is_empty() {
-            eprintln!(
-                "wyatt: stopped these commands, which had the network and could read the new private files: {}",
-                stopped.join(", ")
-            );
-        }
-    }
-    Ok(())
-}
-
-extern "C" fn outlive(_: libc::c_int) {}
-
-/// The files a command wrote must be hidden even when the agent interrupts it.
-/// The command itself still gets the signal.
-fn outlive_signals() {
-    let handler = outlive as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT, libc::SIGPIPE] {
-        // SAFETY: the handler does nothing.
-        unsafe {
-            libc::signal(signal, handler);
-        }
-    }
+    changes.commit()?;
+    state.update_ledger(|ledger| passing.iter().for_each(|p| drop(ledger.remove(p))))?;
+    // Again, for one that started while the files were moved.
+    stop_networked(&state, state_dir, &job.session)
 }
 
 /// `wyatt hook private`: the outside half of a private command.
-pub fn private_run(state_dir: &Path, job: &str, command: &[OsString]) -> anyhow::Result<u8> {
-    let job: Job = serde_json::from_str(job).context("reading the job")?;
+pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow::Result<u8> {
+    let text = fs::read(job).context("reading the job")?;
+    fs::remove_file(job)?;
+    let job: Job = serde_json::from_slice(&text).context("reading the job")?;
     let mut live = Live::open(state_dir, &job.project)?;
     let masker = Masker::new(&cells(&job.private, &job.named)?, &live.vault);
     let ledger = live.state.ledger()?;
@@ -417,13 +390,16 @@ pub fn private_run(state_dir: &Path, job: &str, command: &[OsString]) -> anyhow:
     }
 
     let real = live.vault.reveal(&job.command, labels::in_shell).into_owned();
+    let scratch = Scratch::new(state_dir)?;
     let mut command = command.to_vec();
+    // After `exec`, which the hook wrote as the second word.
+    if command.get(1).is_none_or(|a| a != "exec") {
+        bail!("not a `wyatt exec` command");
+    }
+    command.splice(2..2, ["--scratch".into(), scratch.dir.clone().into()]);
     let setup = "export TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1\n";
     command.extend(["bash".into(), "-c".into(), script(&format!("{setup}{real}"), false).into()]);
 
-    let skip = job.project.join(".git");
-    let before = snapshot(&job.roots, &skip)?;
-    outlive_signals();
     let live = Arc::new(Mutex::new(live));
     let code = run_cleaned(
         &command,
@@ -434,6 +410,6 @@ pub fn private_run(state_dir: &Path, job: &str, command: &[OsString]) -> anyhow:
             Some(masked.unwrap_or_else(|e| format!("wyatt withheld a line: {e}\n")))
         }),
     );
-    settle(state_dir, &job, &before, table).context("hiding what the command wrote")?;
+    settle(state_dir, &job, &scratch.dir, table).context("writing what the command wrote")?;
     code
 }
