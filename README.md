@@ -27,7 +27,6 @@ rules
 - **Humans in the loop.** `approve` rules hold a call until a named operator runs `wyatt approve`, or until the agent's own UI asks the user.
 - **A kill switch that stops things.** `wyatt freeze` denies every new call and kills the process group of every running tool.
 - **An audit log you can check.** Every record is hash chained and signed with Ed25519. Records cover outcomes too: exit status, duration, and the size and SHA-256 of the output. `wyatt audit verify` names the line that was changed.
-- **MCP servers behind policy.** `wyatt mcp` sits between an MCP host and a stdio server. It hides tools the policy never allows, hides tools whose descriptions carry hidden or steering instructions, pins each tool definition so a later change is caught, checks every `tools/call`, and redacts results.
 - **Ready to deploy.** A hardened systemd unit runs the daemon as its own user, gives agents the agent socket through one group and operators the control socket through another.
 
 ## Quick start
@@ -98,7 +97,6 @@ If `refunds.md` holds something that looks like a credential, the redactor remov
 | Python code calling tools | `Client.call` for tools Wyatt runs, `@client.tool(name)` for tools your code runs |
 | LangChain | `wyatt.langchain.protect(client, tool)` |
 | OpenAI Agents SDK | `wyatt.openai_agents.protect(client, *tools)` (input and output guardrails) |
-| An MCP server | `wyatt mcp --server github -- npx -y @modelcontextprotocol/server-github` as the server command in the host |
 | Claude Code | `wyatt hook claude-code --print-settings` prints the `PreToolUse` and `PostToolUse` hooks |
 | Any other language | The protocol is one JSON object per line over a Unix socket; see `crates/wyatt/src/proto.rs` |
 
@@ -117,7 +115,6 @@ Tools your own code runs (`delegate` and `mcp` drivers) get the policy check, DL
 | `wyatt freeze`, `unfreeze` | The kill switch |
 | `wyatt reload` | Loads the policy again; a file with errors is refused and the old policy stays |
 | `wyatt audit tail -f`, `show`, `verify` | Reads and verifies the audit log |
-| `wyatt mcp --scan` | Starts an MCP server, lists its tools and shows which ones the gateway would hide |
 | `wyatt token` | Makes an agent token and the hash for the policy |
 | `wyatt bench` | Measures the decision engine on one call |
 
@@ -175,10 +172,9 @@ AGT is the best known open source project in this space, and it covers far more 
 | Audit log | Tamper evident; records "attempts, not outcomes" (LIMITATIONS 2) | Hash chain, Ed25519 on every record, outcome records with exit status and output hash |
 | Kill switch | Calls a registered callback; "stops non-cooperating execution only if the registered callback stops it" (LIMITATIONS 13) | Kills the tool's process group |
 | OS sandbox for tools | Agent Runtime offers "execution sandboxing with four privilege rings"; the recommended architecture puts OS and network isolation in a separate infrastructure layer | Landlock, rlimits, `openat2`, pinned DNS, enforced by the daemon |
-| MCP | Security gateway: poisoning, drift, typosquatting, hidden instructions | Gateway: policy on calls, poisoning and hidden characters, definition pinning, DLP on results; no typosquatting check |
 | Policy languages | YAML, OPA Rego, Cedar | YAML with a typed condition language |
 | Languages | Python, TypeScript, .NET, Go, Rust SDKs | Rust daemon; Python client; any language over the socket protocol |
-| Frameworks | 14 listed, including Microsoft Agent Framework, Semantic Kernel, LangChain, CrewAI, OpenAI Agents SDK, Claude Code, Copilot CLI | LangChain, OpenAI Agents SDK, MCP, Claude Code |
+| Frameworks | 14 listed, including Microsoft Agent Framework, Semantic Kernel, LangChain, CrewAI, OpenAI Agents SDK, Claude Code, Copilot CLI | LangChain, OpenAI Agents SDK, Claude Code |
 | Multi-agent mesh, trust scoring, SRE, compliance mappings | Yes | No |
 | Platforms | Anywhere its SDKs run | Linux |
 | Policy decision time | Under 0.1 ms (published) | 1.9 µs p50 engine, 66 µs p50 end to end |
@@ -203,7 +199,7 @@ python examples/attacks/run.py
 wyatt test examples/*/tests.yaml
 ```
 
-The crates are `wyatt-core` (policy model, conditions, decision engine, DLP, MCP checks; no I/O and no clock, so every decision is reproducible) and `wyatt` (daemon, CLI, drivers, audit log, MCP gateway, hooks).
+The crates are `wyatt-core` (policy model, conditions, decision engine, DLP; no I/O and no clock, so every decision is reproducible) and `wyatt` (daemon, CLI, drivers, audit log, hooks).
 
 ## Author
 

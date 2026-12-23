@@ -49,7 +49,7 @@ Each tool has a driver. The first five run inside the daemon, so the agent never
 | `proc` | in the daemon | `args` (list, appended to `command`) | `command`, `cwd`, `env`, `sandbox` |
 | `http` | in the daemon | `url`, plus `body` for post, put and patch | `method`, `hosts`, `headers`, `allow_private` |
 | `delegate` | in the agent | declared in `args` | |
-| `mcp` | in an MCP server, through `wyatt mcp` | declared in `args` | |
+| `mcp` | in an MCP server the agent already uses | declared in `args` | |
 
 Settings every tool takes: `description`, `args`, `labels`, `timeout`, `max_output`.
 

@@ -62,7 +62,7 @@ pub fn lint(p: &Policy) -> Vec<Diag> {
             out.push(
                 Level::Warning,
                 format!("agents.{}", a.name),
-                "no uid, gid, exe or token: the daemon will refuse this agent (the hook and MCP gateway do not need a binding)",
+                "no uid, gid, exe or token: the daemon will refuse this agent (the hook does not need a binding)",
             );
         }
     }

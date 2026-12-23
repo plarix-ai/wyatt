@@ -60,20 +60,6 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **The signing key lives on the host.** Root, or anyone who reads `/var/lib/wyatt/audit.key`, can sign forged records. The signatures protect against edits by the agent, not against the machine's administrator.
 
-## MCP gateway
-
-**stdio only.** `wyatt mcp` wraps servers started as a command. Servers reached over HTTP are not supported.
-
-**Requests from the server pass through.** Sampling, elicitation and roots requests from the server to the host are relayed without a policy check. Only `tools/list` and `tools/call` are governed.
-
-**Batches are refused.** A JSON-RPC batch from the host gets an error, because each call in it would need its own decision.
-
-**Poisoning checks are patterns.** The gateway hides tools whose definitions contain invisible characters or known steering phrases. An instruction worded in a way the patterns do not know gets through. Hidden or denied tools are a backstop; the policy on `tools/call` is the control.
-
-**Pins are trust on first use.** A tool definition is pinned the first time the gateway sees it. A server that is already poisoned when first run, in a way the scan does not catch, is pinned as it is. Run `wyatt mcp --scan` and read the definitions before the first real run.
-
-**No typosquatting check.** The gateway does not compare server or tool names against known ones.
-
 ## Policy language
 
 **Time is UTC.** `time.hour` and `time.weekday` are in UTC. Business hours in another zone need the hours shifted, and the shift changes with daylight saving time.

@@ -28,7 +28,7 @@ We do not defend against:
 ```
  agent process (uid 1001)           wyattd (uid wyatt)
  ┌──────────────────────┐   unix    ┌──────────────────────────────────────────┐
- │ python SDK / MCP /   │──socket──►│ identity: SO_PEERCRED + exe + token      │
+ │ python SDK /         │──socket──►│ identity: SO_PEERCRED + exe + token      │
  │ framework adapter    │           │ schema check, path normalisation         │
  └──────────────────────┘           │ policy engine (deny overrides allow)     │
                                     │ session and agent labels, limits         │
@@ -43,7 +43,7 @@ We do not defend against:
 Two crates:
 
 - `wyatt-core`: the policy model, condition matching, path normalisation, decision engine, session state, DLP and static checks. It has no I/O and no clock (time comes in as an argument), so every decision is reproducible in tests.
-- `wyatt`: the daemon, CLI, tool drivers, audit log, MCP gateway and Claude Code hook.
+- `wyatt`: the daemon, CLI, tool drivers, audit log and Claude Code hook.
 
 The Python package `wyatt-client` speaks the socket protocol and has adapters for LangChain and the OpenAI Agents SDK. The protocol is one JSON object per line, so a client in another language is a few hundred lines.
 
@@ -62,7 +62,6 @@ The daemon uses one OS thread per connection and no async runtime. Local agents 
 9. **Policies are tested like code.** `wyatt check` runs static checks: unknown names, arguments that a tool does not have, invalid regexes, conditions that can never hold (such as `time.hour: 24`), allow rules that a deny always overrides, allow rules hidden behind an `approve` rule with no condition, and broad allows with no conditions. `wyatt test` runs YAML test cases, including multi-step sessions, fixed times and prior history, and fails CI on a wrong verdict.
 10. **Approvals go where the human is.** By default an `approve` verdict holds the call in the daemon until an operator answers on the control socket, and the answer is recorded under the operator's Unix user name, which is what a rule's `approvers` list matches. A client with its own user interface (Claude Code asks the user itself) can ask for the verdict instead and handle the question; the call then counts against the session at once, since a yes runs the tool without coming back.
 11. **The kill switch is enforced by the daemon.** `wyatt freeze` denies every new call, denies every waiting approval and sends SIGKILL to the process group of every running tool. The caller of a killed tool gets status `stopped` with the reason, so it can tell a freeze from a crash.
-12. **MCP servers sit behind the same policy.** `wyatt mcp` runs a stdio MCP server as a child and proxies JSON-RPC between it and the host. Tool names become `mcp__<server>__<tool>`, and a policy can cover a whole server with a pattern such as `mcp__github__*`; an exact entry wins over a pattern. On `tools/list` the gateway asks the daemon which tools the agent could ever be allowed (the `visible` op), inspects each definition for hidden characters and steering text, and compares it with its pinned hash; tools that fail any of these are left out of the list and refused if called. Each `tools/call` is checked first, and the result goes back through DLP. Gateway events such as a changed definition are written to the daemon's audit log with the `notice` op, so the gateway needs no key of its own.
 
 ## What Wyatt is not
 

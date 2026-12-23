@@ -7,7 +7,7 @@ How Wyatt maps to the [OWASP Top 10 for Agentic Applications](https://genai.owas
 | ASI01 | Agent Goal Hijack | Partial |
 | ASI02 | Tool Misuse and Exploitation | Strong |
 | ASI03 | Identity and Privilege Abuse | Strong on one host |
-| ASI04 | Agentic Supply Chain Vulnerabilities | Partial |
+| ASI04 | Agentic Supply Chain Vulnerabilities | Not covered |
 | ASI05 | Unexpected Code Execution | Partial |
 | ASI06 | Memory and Context Poisoning | Partial |
 | ASI07 | Insecure Inter-Agent Communication | None |
@@ -17,7 +17,7 @@ How Wyatt maps to the [OWASP Top 10 for Agentic Applications](https://genai.owas
 
 ## ASI01 Agent Goal Hijack
 
-Wyatt does not detect injected instructions. It assumes the agent's goal will be hijacked and limits what the hijacked agent can do: deny by default, typed arguments, path and host allowlists, and labels that block "read the secret, then send it" across calls and sessions. The MCP gateway hides tools whose descriptions carry steering text or invisible characters, which closes one route for injection.
+Wyatt does not detect injected instructions. It assumes the agent's goal will be hijacked and limits what the hijacked agent can do: deny by default, typed arguments, path and host allowlists, and labels that block "read the secret, then send it" across calls and sessions.
 
 To use: allow only the tools and arguments a task needs. Add a `no-exfil` rule on `history.labels` for every tool that can send data out.
 
@@ -35,9 +35,7 @@ Limit: identity is local to one host. There is no delegation chain (an agent act
 
 ## ASI04 Agentic Supply Chain Vulnerabilities
 
-`wyatt mcp` pins every tool definition by hash and hides a tool whose definition changes (a rug pull) until an operator runs `--repin`. It hides tools with invisible Unicode, bidi controls or known steering phrases, and warns on mentions of credential files. `wyatt mcp --scan` shows all of this before the server is first used.
-
-Limit: no signature or provenance check on servers or packages, no typosquatting check, and the poisoning checks are patterns.
+Not covered. Wyatt does not check where a tool, server or package came from. A policy still decides every call the tool receives.
 
 ## ASI05 Unexpected Code Execution
 
