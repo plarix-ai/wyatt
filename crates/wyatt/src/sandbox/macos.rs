@@ -51,6 +51,7 @@ const BASE: &str = r##"(version 1)
 /// trustd above is left out too: it fetches the URLs a certificate names.
 /// Shared memory and SysV queues would hand data to a later, networked command.
 const NETWORK_OFF: &str = r#"(deny network*)
+(deny network-outbound (remote unix-socket (path-regex #"^/")))
 (deny ipc-posix-shm-write-create ipc-posix-shm-write-data)
 (deny ipc-sysv-shm ipc-sysv-msg)"#;
 
@@ -64,7 +65,7 @@ const NETWORK_ON: &str = r#"(allow mach-lookup
 (deny network-outbound)
 (allow network-outbound (remote ip "*:*"))
 ; Some releases count a unix socket as an address too.
-(deny network-outbound (remote unix-socket (subpath "/")))
+(deny network-outbound (remote unix-socket (path-regex #"^/")))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))"#;
 
 /// Where macOS keeps passwords. securityd is refused above; this covers the files.

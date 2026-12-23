@@ -115,7 +115,9 @@ fn outside_sockets_are_out_of_reach_and_own_ones_work() {
             }
             assert!(!text(&h.sandboxed(extra, &dial)).contains("dialled"), "{}", path.display());
         }
-        assert!(!text(&h.sandboxed(&[], &dial)).contains("dialled"), "{}", path.display());
+        for extra in [&[][..], &["--no-net"]] {
+            assert!(!text(&h.sandboxed(extra, &dial)).contains("dialled"), "{extra:?} {}", path.display());
+        }
     }
     fs::remove_dir_all(&tmux).unwrap();
     let own = "python3 -c 'import socket; a=socket.socket(socket.AF_UNIX); a.bind(\"own.sock\"); a.listen(); socket.socket(socket.AF_UNIX).connect(\"own.sock\"); print(\"own ok\")'; rm own.sock";
