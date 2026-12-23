@@ -89,6 +89,12 @@ enum Cmd {
         /// File or directory the command must not read. Skipped if missing.
         #[arg(long, value_name = "PATH")]
         hide: Vec<PathBuf>,
+        /// Also hide every secret `wyatt scan` finds, here and in the home directory.
+        #[arg(long)]
+        secrets: bool,
+        /// Secret that --secrets must leave readable, such as the agent's own login.
+        #[arg(long, value_name = "PATH", requires = "secrets")]
+        show: Vec<PathBuf>,
         /// Path that stays read-only even inside a --write directory.
         #[arg(long, value_name = "PATH")]
         protect: Vec<PathBuf>,
@@ -105,7 +111,7 @@ enum Cmd {
         #[arg(long)]
         state: Option<PathBuf>,
         /// Take the lists from a spec the hook wrote, instead of the flags.
-        #[arg(long, conflicts_with_all = ["hide", "protect", "write", "no_net", "keep_env"])]
+        #[arg(long, conflicts_with_all = ["hide", "secrets", "protect", "write", "no_net", "keep_env"])]
         spec: Option<String>,
         /// The command is one string, a simple `git` or `gh` command that may
         /// use its credential. Checked again inside the sandbox.
@@ -271,11 +277,12 @@ fn main() -> ExitCode {
             .and_then(|ok| done(ok, 2)),
         Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
-        Cmd::Exec { hide, protect, write, no_net, keep_env, state, spec, brokered, scratch, command } => {
+        Cmd::Exec { mut hide, secrets, show, protect, write, no_net, keep_env, state, spec, brokered, scratch, command } => {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
                 Some(id) => spec::take(&state, &id),
-                None => Ok((sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
+                None => (if secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
+                    .map(|()| (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None }, keep_env)),
             };
             Ok(ExitCode::from(match loaded {
                 Ok((mut spec, keep_env)) => {
