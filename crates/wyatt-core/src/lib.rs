@@ -9,6 +9,7 @@ pub mod cond;
 pub mod dlp;
 pub mod engine;
 pub mod error;
+pub mod labels;
 pub mod net;
 pub mod policy;
 

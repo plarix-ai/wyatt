@@ -8,16 +8,22 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wyatt_core::labels::Vault;
 
 use crate::clock;
 
 pub const UNTRUSTED: &str = "untrusted";
 pub const SECRET: &str = "secret";
+/// A file whose values the model may not see. Never a label of a session.
+#[expect(dead_code, reason = "for the command that opens private files")]
+pub const PRIVATE: &str = "private";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Label {
@@ -96,7 +102,7 @@ fn replace<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 impl State {
     pub fn open(dir: &Path) -> io::Result<State> {
-        for d in [dir.to_path_buf(), dir.join("sessions"), dir.join("tmp")] {
+        for d in [dir.to_path_buf(), dir.join("sessions"), dir.join("tmp"), dir.join("vault")] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
         }
         Ok(State { dir: dir.to_path_buf() })
@@ -151,6 +157,24 @@ impl State {
 
     pub fn ledger(&self) -> io::Result<Ledger> {
         read(&self.dir.join("files.json"))
+    }
+
+    #[expect(dead_code, reason = "for the command that opens private files")]
+    fn vault_file(&self, project: &Path) -> PathBuf {
+        let name = hex::encode(Sha256::digest(project.as_os_str().as_bytes()));
+        self.dir.join("vault").join(format!("{}.json", &name[..32]))
+    }
+
+    #[expect(dead_code, reason = "for the command that opens private files")]
+    /// The labels of a project's private values. The directory is one no
+    /// sandboxed command can read.
+    pub fn vault(&self, project: &Path) -> io::Result<Vault> {
+        read(&self.vault_file(project))
+    }
+
+    #[expect(dead_code, reason = "for the command that opens private files")]
+    pub fn update_vault(&self, project: &Path, change: impl FnOnce(&mut Vault)) -> io::Result<Vault> {
+        self.update(&self.vault_file(project), change)
     }
 
     pub fn update_ledger(&self, change: impl FnOnce(&mut Ledger)) -> io::Result<Ledger> {

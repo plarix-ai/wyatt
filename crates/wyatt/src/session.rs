@@ -199,6 +199,7 @@ impl Turn {
             p.expand(&mut hide)?;
         }
         hide.retain(|p| !config.show.iter().any(|s| s.covers(p)));
+        hide.extend(config.private_files()?);
         hide.push(self.config_dir.clone());
         Ok(Secrets { hide: hide.iter().map(|p| paths::canonical(p)).collect() })
     }
@@ -206,6 +207,9 @@ impl Turn {
     fn holds_secret(&self, path: &Path, config: &Config, secrets: &Secrets) -> bool {
         let environ = path.starts_with("/proc") && path.ends_with("environ");
         if environ || path.starts_with(&self.state_dir) || path.starts_with(&self.config_dir) {
+            return true;
+        }
+        if config.is_private(path) {
             return true;
         }
         let named = secrets::classify(path, &self.home).is_some() || config.hide.iter().any(|h| h.covers(path));
