@@ -375,12 +375,13 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
             Cow::Borrowed(_) => None,
             Cow::Owned(redacted) => Some(redacted),
         }),
+        false,
     )
 }
 
 /// Runs `command` with `clean` between it and whoever reads its output, and
 /// returns its exit code.
-pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
+pub fn run_cleaned(command: &[OsString], clean: Clean, sealed: bool) -> anyhow::Result<u8> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::piped())
@@ -391,9 +392,15 @@ pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
     pipe(child.stdout.take().context("stdout")?, false, clean.clone(), done.clone());
     pipe(child.stderr.take().context("stderr")?, true, clean, done);
     let status = child.wait()?;
-    // A process left running keeps the pipes open; do not wait for it.
     for _ in 0..2 {
-        let _ = finished.recv_timeout(Duration::from_millis(500));
+        if sealed {
+            // Nothing outlives a sealed command, so its output ends: all of it
+            // is waited for, however long it takes to clean.
+            let _ = finished.recv();
+        } else {
+            // A process left running keeps the pipes open; do not wait for it.
+            let _ = finished.recv_timeout(Duration::from_millis(500));
+        }
     }
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
 }

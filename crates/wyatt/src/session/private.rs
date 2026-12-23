@@ -439,6 +439,7 @@ pub fn private_run(state_dir: &Path, job: &str, command: &[OsString]) -> anyhow:
             // Always a new string: the raw bytes must never pass.
             Some(masked.unwrap_or_else(|e| format!("wyatt withheld a line: {e}\n")))
         }),
+        true,
     );
     settle(state_dir, &job, &before, table).context("hiding what the command wrote")?;
     code
