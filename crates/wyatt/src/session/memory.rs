@@ -13,22 +13,35 @@ use crate::state::{self, Stamp, UNTRUSTED};
 use crate::{agents, clock, config, paths};
 
 impl Turn {
+    /// The directories outside projects whose files are memory, resolved once:
+    /// the walk asks about every file, and resolving them each time cost more
+    /// than the walk.
+    fn home_memory(&self) -> &[PathBuf] {
+        self.home_memory.get_or_init(|| {
+            let resolved = |a: &agents::Agent| a.home_dirs().into_iter().map(|d| paths::canonical(&d));
+            agents::ALL.iter().flat_map(|a| resolved(a).flat_map(|d| a.memory.iter().map(move |m| d.join(m)))).collect()
+        })
+    }
+
+    /// Claude Code's `projects` directories, which hold its memory per project.
+    fn projects(&self) -> &[PathBuf] {
+        self.projects
+            .get_or_init(|| agents::CLAUDE.home_dirs().iter().map(|d| paths::canonical(d).join("projects")).collect())
+    }
+
     pub(super) fn is_memory(&self, path: &Path) -> bool {
-        let named = path.file_name().is_some_and(agents::is_memory_name);
-        let at_home = agents::ALL.iter().any(|agent| {
-            agent.home_dirs().iter().map(|d| paths::canonical(d)).any(|dir| {
-                path.strip_prefix(&dir).is_ok_and(|rest| {
-                    let top = rest.iter().next().unwrap_or_default();
-                    agent.memory.iter().any(|d| top == *d)
-                })
-            })
-        });
-        let auto = agents::CLAUDE.home_dirs().iter().any(|d| {
-            path.strip_prefix(paths::canonical(d).join("projects"))
-                .is_ok_and(|rest| rest.iter().nth(1).is_some_and(|c| c == "memory"))
-        });
+        path.file_name().is_some_and(agents::is_memory_name) || self.in_memory_place(path)
+    }
+
+    /// Whether everything here is memory, whatever its name.
+    fn in_memory_place(&self, path: &Path) -> bool {
         let in_project = path.strip_prefix(&self.project).is_ok_and(|rest| rest.iter().any(agents::is_agent_dir));
-        named || at_home || auto || in_project
+        let auto = || {
+            self.projects()
+                .iter()
+                .any(|d| path.strip_prefix(d).is_ok_and(|rest| rest.iter().nth(1).is_some_and(|c| c == "memory")))
+        };
+        in_project || self.home_memory().iter().any(|d| path.starts_with(d)) || auto()
     }
 
     /// The directory where Claude Code keeps what it remembers about a project.
@@ -47,10 +60,21 @@ impl Turn {
         for dir in self.project.ancestors().skip(1) {
             files.extend(names().map(|n| dir.join(n)).filter(|f| f.is_file()));
         }
+        // A walk lists one directory at a time, so its place is asked for once.
+        let mut place = (PathBuf::new(), false);
         config::walk(&self.project, &mut |path, is_dir| {
-            if is_dir && path.file_name().is_some_and(agents::is_agent_dir) {
-                dirs.push(path.to_path_buf());
-            } else if !is_dir && self.is_memory(path) {
+            if is_dir {
+                if path.file_name().is_some_and(agents::is_agent_dir) {
+                    dirs.push(path.to_path_buf());
+                }
+                return true;
+            }
+            let parent = path.parent().unwrap_or(path);
+            if place.0 != parent {
+                place = (parent.to_path_buf(), self.in_memory_place(parent));
+            }
+            let named = |n| agents::is_memory_name(n) || agents::is_agent_dir(n);
+            if place.1 || path.file_name().is_some_and(named) {
                 files.push(path.to_path_buf());
             }
             true

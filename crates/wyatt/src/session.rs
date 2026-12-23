@@ -6,6 +6,7 @@ mod line;
 mod memory;
 mod runs;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -131,6 +132,8 @@ struct Turn {
     project: PathBuf,
     /// The commands this event stopped, because the session got a secret.
     stopped: Vec<String>,
+    home_memory: OnceCell<Vec<PathBuf>>,
+    projects: OnceCell<Vec<PathBuf>>,
 }
 
 /// The secret paths of this machine and project.
@@ -168,7 +171,18 @@ impl Turn {
         }
         let config_dir = paths::canonical(&std::path::absolute(paths::config_dir())?);
         let home = paths::canonical(&paths::home());
-        Ok(Turn { ctx, state, session, state_dir, config_dir, home, project, stopped: Vec::new() })
+        Ok(Turn {
+            ctx,
+            state,
+            session,
+            state_dir,
+            config_dir,
+            home,
+            project,
+            stopped: Vec::new(),
+            home_memory: OnceCell::new(),
+            projects: OnceCell::new(),
+        })
     }
 
     fn config(&self) -> anyhow::Result<Config> {
