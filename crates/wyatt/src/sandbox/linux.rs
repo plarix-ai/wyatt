@@ -373,11 +373,10 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     hide.extend(agent_sockets());
     hide.extend([format!("/run/user/{uid}"), format!("/tmp/tmux-{uid}")].map(PathBuf::from));
     let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).collect();
-    if let Some(dir) = &spec.scratch {
-        scratch::check(dir)?;
-    }
-    let own_temps = spec.scratch.is_some() || spec.sealed;
-    let temps = if own_temps { resolve(&scratch::temp_dirs())? } else { Vec::new() };
+    let temps = match &spec.scratch {
+        Some(dir) => scratch::check(dir).and_then(|()| resolve(&scratch::temp_dirs()))?,
+        None => Vec::new(),
+    };
     // A temp directory given as writable is not one here, and must not stand
     // for the project inside it.
     let is_temp = |p: &PathBuf| fs::canonicalize(p).is_ok_and(|p| temps.contains(&p));
@@ -400,12 +399,11 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     let blank_at = PathBuf::from(format!("/proc/self/fd/{}", blank.as_raw_fd()));
     let (changes, read_only) = match &spec.scratch {
         Some(dir) => {
-            let (handle, read_only) = scratch::mount_over(dir, &write, &temps, &cwd)?;
+            let (handle, read_only) = scratch::mount_over(dir, &write, &temps, &cwd, spec.keep)?;
             (Some(handle), read_only)
         }
         None => {
             read_only_except(&write)?;
-            scratch::empty(&temps, &write, &cwd)?;
             (None, Vec::new())
         }
     };
@@ -443,11 +441,11 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         mount(&pts.join("ptmx"), Path::new("/dev/ptmx"), "", libc::MS_BIND, "")?;
     }
     new_session_keyring()?;
-    pidns::enter(changes, spec.sealed)?;
+    pidns::enter(changes, spec.keep)?;
     // Step back in through the new mounts, not through the old directory handle.
     std::env::set_current_dir(&cwd).map_err(ctx(cwd.display()))?;
     close_other_descriptors()?;
-    if spec.scratch.is_some() {
+    if spec.scratch.is_some() && !spec.keep {
         silence_descriptor_nine()?;
     }
     let mut writable = [&spec.write[..], &temps].concat();

@@ -2,6 +2,7 @@
 //! sandbox line, redaction and the audit log are all handled here; an adapter
 //! only translates its agent's JSON into an [`Event`] and a [`Reply`] back.
 
+mod commit;
 mod line;
 mod memory;
 mod private;

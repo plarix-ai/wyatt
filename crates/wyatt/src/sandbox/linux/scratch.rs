@@ -1,4 +1,5 @@
-//! Throw-away writes: what the command changes is gone when it ends.
+//! Writes into a layer of their own: thrown away when the command ends, or
+//! left there for the caller to look at first.
 //!
 //! Each writable directory becomes an overlay whose changes land in the
 //! scratch directory, and the temp directories become empty ones. Without an
@@ -7,6 +8,7 @@
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -62,12 +64,6 @@ fn private(temp: &Path, needed: &[&PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes the temp directories private and empty, but for what the command needs.
-pub fn empty(temps: &[PathBuf], write: &[PathBuf], cwd: &PathBuf) -> io::Result<()> {
-    let needed: Vec<&PathBuf> = write.iter().filter(|p| p.exists()).chain([cwd]).collect();
-    temps.iter().try_for_each(|t| private(t, &needed))
-}
-
 /// Everything read-only, then the overlays and private directories on top.
 /// Comes before the blanks: an overlay does not show what is mounted below the
 /// directory it lies over. Returns a handle on the scratch directory, which the
@@ -78,6 +74,7 @@ pub fn mount_over(
     write: &[PathBuf],
     temps: &[PathBuf],
     cwd: &PathBuf,
+    keep: bool,
 ) -> io::Result<(fs::File, Vec<PathBuf>)> {
     let mut read_only = Vec::new();
     let scratch = fs::canonicalize(scratch)?;
@@ -87,12 +84,19 @@ pub fn mount_over(
         if !dir.is_dir() {
             continue;
         }
-        if let Err(e) = overlay(dir, &scratch.join(n.to_string())) {
+        let changes = scratch.join(n.to_string());
+        if let Err(e) = overlay(dir, &changes) {
+            if keep {
+                return Err(ctx(format_args!("no overlay for {}, so the command cannot run there", dir.display()))(e));
+            }
             eprintln!("wyatt: {} is read-only for this command, no overlay here: {e}", dir.display());
             read_only.push(dir.clone());
+        } else if keep {
+            fs::write(changes.join("dir"), dir.as_os_str().as_bytes())?;
         }
     }
-    empty(temps, write, cwd)?;
+    let needed: Vec<&PathBuf> = write.iter().filter(|p| p.exists()).chain([cwd]).collect();
+    temps.iter().try_for_each(|t| private(t, &needed))?;
     Ok((handle, read_only))
 }
 

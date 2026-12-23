@@ -37,7 +37,7 @@ pub fn honour_ignore_files(spec: &mut Spec) -> anyhow::Result<()> {
 pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsString], brokered: bool) -> u8 {
     let ready = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(state);
     let confined = ready.and_then(|()| {
-        if spec.sealed && !cfg!(target_os = "linux") {
+        if spec.keep && !cfg!(target_os = "linux") {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "private files need Linux"));
         }
         // A brokered command is checked twice: here, and again inside.
