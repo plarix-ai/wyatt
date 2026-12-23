@@ -303,11 +303,13 @@ fn fold(text: &str) -> String {
     text.chars().map(|c| c.to_lowercase().next().filter(|low| low.len_utf8() == c.len_utf8()).unwrap_or(c)).collect()
 }
 
-/// Whether nothing that belongs to the same word touches `text[start..end]`.
-fn stands_alone(text: &str, start: usize, end: usize) -> bool {
+/// Whether nothing that belongs to the same word touches `text[start..end]`. An
+/// underscore joins an ordinary word, but not a `telling` value: a file name such
+/// as `letter_Marta Vexley.txt` must not show it.
+fn stands_alone(text: &str, start: usize, end: usize, telling: bool) -> bool {
     // Chinese and Japanese put no space between a name and the next word.
     let cjk = |c: char| matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
-    let word = |c: char| (c.is_alphanumeric() && !cjk(c)) || c == '_';
+    let word = |c: char| (c.is_alphanumeric() && !cjk(c)) || (c == '_' && !telling);
     let inside = |edge: Option<char>, next: Option<char>| edge.is_some_and(word) && next.is_some_and(word);
     !inside(text[start..end].chars().next(), text[..start].chars().next_back())
         && !inside(text[start..end].chars().next_back(), text[end..].chars().next())
@@ -433,18 +435,15 @@ impl Masker {
     fn hits(&self, text: &str, place: Reach) -> Vec<(usize, usize, &str)> {
         // Every match is looked at: a long one that is part of another word
         // must not hide a shorter one that stands alone.
-        let mut hits: Vec<_> = self
-            .finder
-            .find_overlapping_iter(&fold(text))
-            .filter_map(|m| {
-                let (kind, reach) = &self.known[m.pattern().as_usize()];
-                (*reach <= place && stands_alone(text, m.start(), m.end())).then_some((
-                    m.start(),
-                    m.end(),
-                    kind.as_str(),
-                ))
-            })
-            .collect();
+        let mut hits: Vec<_> =
+            self.finder
+                .find_overlapping_iter(&fold(text))
+                .filter_map(|m| {
+                    let (kind, reach) = &self.known[m.pattern().as_usize()];
+                    (*reach <= place && stands_alone(text, m.start(), m.end(), *reach == Reach::Everywhere))
+                        .then_some((m.start(), m.end(), kind.as_str()))
+                })
+                .collect();
         hits.sort_by_key(|&(start, end, _)| (start, Reverse(end)));
         let mut from = 0;
         hits.retain(|&(start, end, _)| {
