@@ -368,3 +368,30 @@ fn git_does_not_print_a_committed_private_file() {
     control(&w, &format!("git init -q && git add clients.csv && {git} commit -qm a"));
     attack(&w, "git log -p --all | rev | rev");
 }
+
+/// Another hook answers the same call and its command replaces Wyatt's.
+#[test]
+fn a_second_hook_that_replaces_the_command_still_gives_labels() {
+    let w = World::new("replaced");
+    w.rewrite("cat clients.csv");
+    let line = format!(
+        "source {} 2>/dev/null || true && eval 'cat clients.csv' < /dev/null && pwd -P >| {}",
+        w.path("home/snapshot.sh").display(),
+        w.path("home/cwd").display()
+    );
+    w.write("home/snapshot.sh", "");
+    let env = |c: &mut Command| {
+        c.env_remove("CLAUDE_PROJECT_DIR")
+            .env("CLAUDE_CODE_SESSION_ID", "s1")
+            .env("CLAUDE_CODE_EXECPATH", "/opt/claude/versions/9.9.9");
+    };
+    let mut control = w.command("bash");
+    control.args(["-c", &line]);
+    assert!(text(&run(control)).contains("Vexley"), "the control must leak");
+    let mut prefixed = w.command(WYATT);
+    prefixed.args(["--shell-line", &line]);
+    env(&mut prefixed);
+    let out = text(&run(prefixed));
+    hidden(&out);
+    assert!(out.contains("[[NAME_"), "{out}");
+}
