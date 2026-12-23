@@ -56,7 +56,9 @@ impl World {
             .env("CLAUDE_PROJECT_DIR", self.path("home/proj"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CARGO_HOME")
-            .env_remove("CARGO_TARGET_DIR");
+            .env_remove("CARGO_TARGET_DIR")
+            // CI denies warnings; the little project built here is not ours.
+            .env_remove("RUSTFLAGS");
         c
     }
 
