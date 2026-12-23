@@ -40,7 +40,8 @@ impl Home {
         let command = format!("'{}' hook claude-code", env!("CARGO_BIN_EXE_wyatt"));
         let group = json!([{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]);
         let hooks: serde_json::Map<_, _> = events.iter().map(|e| (e.to_string(), group.clone())).collect();
-        self.write(at, &json!({ "hooks": hooks }).to_string());
+        let env = json!({"CLAUDE_CODE_SHELL_PREFIX": "wyatt --shell-line"});
+        self.write(at, &json!({ "hooks": hooks, "env": env }).to_string());
     }
 
     /// Exit code and output, with only `vars` and `HOME` in the environment.
@@ -139,7 +140,7 @@ fn a_partial_hook_is_reported() {
     assert_eq!(r["hook"]["missing"].as_array().unwrap().len(), 7);
     let gone = json!({"hooks": {"PreToolUse": [{"hooks": [{"command": "'/no/wyatt' hook claude-code"}]}]}});
     h.write(".claude/settings.json", &gone.to_string());
-    assert_eq!(h.json(&[]).1["hook"]["missing"].as_array().unwrap().len(), 9, "a missing binary does not count");
+    assert_eq!(h.json(&[]).1["hook"]["missing"].as_array().unwrap().len(), 10, "a missing binary does not count");
 }
 
 #[test]
