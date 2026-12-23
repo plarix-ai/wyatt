@@ -6,7 +6,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Linux only for now.** macOS builds are not verified and not ready to use. WSL2 is not tested.
 
-**On macOS, a command outlives a killed Wyatt.** Linux ends the command when Wyatt itself is killed. macOS has no such signal, and a watcher would die with Wyatt. A command that Wyatt ends normally, by timeout or by Ctrl-C, is still stopped. A command that was started and then lost its Wyatt keeps running inside the same sandbox, with the same limits.
+**On macOS, a command outlives a killed Wyatt.** Linux ends the command when Wyatt itself is killed. macOS has no such signal, and a watcher would die with Wyatt. The orphan keeps running inside the same sandbox, with the same limits.
 
 **Secrets, not source code.** Ordinary files stay readable, and a session that has not touched a secret keeps the network. A manipulated agent can send your code out. If the code itself is secret, do not give the agent a network.
 
