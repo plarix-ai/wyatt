@@ -134,7 +134,7 @@ pub fn label(as_text: bool, as_table: bool) -> anyhow::Result<()> {
     }
     let out = masked(&state, &project, &cells, |m, v| match (as_text, as_table) {
         (_, true) => m.mask_output(v, &input, Form::Table, &Seen::default()),
-        (true, _) => m.text(v, &input),
+        (true, _) => m.text(v, &input, &Seen::default()),
         _ => m.mask(v, &input).into_owned(),
     })?;
     print(&out)
