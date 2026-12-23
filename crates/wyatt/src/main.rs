@@ -31,7 +31,7 @@ struct Cli {
 enum Cmd {
     /// Validate and lint a policy file.
     Check {
-        /// Policy file [default: $WYATT_POLICY or ./wyatt.yaml]
+        /// Policy file [default: $WYATT_POLICY or policy.yaml in the config directory]
         policy: Option<PathBuf>,
         /// Fail on warnings too.
         #[arg(long)]
@@ -51,35 +51,28 @@ enum Cmd {
         #[arg(long)]
         only: Option<String>,
     },
-    /// Decide one call and show which rules matched and why. Exits 2 if denied.
+    /// Match one call against the policy and show why. Exits 2 if denied.
     Eval {
         tool: String,
-        /// Arguments as JSON, or @file.
+        /// The tool input as JSON, or @file.
         #[arg(default_value = "{}")]
         args: String,
-        #[arg(short, long)]
-        agent: String,
         #[arg(short, long)]
         policy: Option<PathBuf>,
         /// Labels the session already has.
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
-        /// Calls the session already made.
-        #[arg(long, default_value_t = 0)]
-        calls: u64,
         /// Decide as if at this time (RFC 3339, UTC).
         #[arg(long)]
         now: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Measure decision speed of the engine on one call.
+    /// Measure how long the policy takes on one call.
     Bench {
         tool: String,
         #[arg(default_value = "{}")]
         args: String,
-        #[arg(short, long)]
-        agent: String,
         #[arg(short, long)]
         policy: Option<PathBuf>,
         #[arg(short, default_value_t = 200_000)]
@@ -209,7 +202,7 @@ enum AuditCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Print one record and every record that refers to it.
+    /// Print one record in full.
     Show { seq: u64 },
 }
 
@@ -236,22 +229,20 @@ fn main() -> ExitCode {
         Cmd::Test { files, policy, only } => {
             cmd::policy::test(policy.as_deref(), &files, only.as_deref()).and_then(|ok| done(ok, 1))
         }
-        Cmd::Eval { tool, args, agent, policy, labels, calls, now, json } => json_arg(&args)
+        Cmd::Eval { tool, args, policy, labels, now, json } => json_arg(&args)
             .and_then(|args| {
                 cmd::policy::eval(cmd::policy::EvalArgs {
                     policy: &policy.unwrap_or_else(paths::policy),
-                    agent: &agent,
                     tool: &tool,
                     args,
                     labels,
-                    calls,
                     now,
                     json,
                 })
             })
             .and_then(|ok| done(ok, 2)),
-        Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
-            .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
+        Cmd::Bench { tool, args, policy, n } => ok(json_arg(&args)
+            .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &tool, args, n.max(1)))),
         Cmd::Exec { hide, protect, write, no_net, keep_env, state, command } => {
             let spec = sandbox::Spec { hide, protect, write, net: !no_net };
             Ok(ExitCode::from(cmd::exec::run(&spec, &state.unwrap_or_else(paths::state_dir), &keep_env, &command)))
