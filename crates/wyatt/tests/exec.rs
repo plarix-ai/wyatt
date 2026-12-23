@@ -11,9 +11,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::symlink;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -607,9 +605,22 @@ mod linux {
         assert!(!h.path("proj/ran").exists());
     }
 
+    /// Ubuntu's AppArmor lets `unshare` make a user namespace but nothing in it
+    /// make another, so the tests that need one inside the other cannot run.
+    fn namespaces_nest(h: &Home) -> bool {
+        let ok = h.command("unshare").args(["-Ur", "unshare", "-Urm", "true"]).output().unwrap().status.success();
+        if !ok {
+            eprintln!("skipped: user namespaces do not nest here");
+        }
+        ok
+    }
+
     #[test]
     fn a_caller_that_is_root_in_its_namespace_reads_nothing() {
         let h = Home::new("root");
+        if !namespaces_nest(&h) {
+            return;
+        }
         let mut c = h.command("unshare");
         c.args(["-Ur", env!("CARGO_BIN_EXE_wyatt"), "exec", "--hide"]).arg(h.path(".ssh"));
         c.arg("--hide").arg(h.path("proj/.env")).args(["--", "bash", "-c"]);
@@ -884,6 +895,9 @@ while [ $# -gt 0 ]; do [ "$1" = --body-file ] && cat "$2" >> posted; shift; done
     #[test]
     fn without_an_overlay_the_project_is_read_only() {
         let h = Home::new("fallback");
+        if !namespaces_nest(&h) {
+            return;
+        }
         for d in ["l", "u", "w", "merged"] {
             fs::create_dir(h.path(d)).unwrap();
         }
