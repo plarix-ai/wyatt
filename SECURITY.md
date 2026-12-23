@@ -4,7 +4,8 @@
 
 Use GitHub private vulnerability reporting: open the repository's **Security** tab
 and choose **Report a vulnerability**. Do not open a public issue for a way around
-Wyatt. Say which version and kernel you used and give the steps. Use fake secrets.
+Wyatt. Say which version and kernel you used and give the steps. Use fake secrets and
+fake personal data.
 
 ## Threat model
 
@@ -15,13 +16,16 @@ attacker's.
 In scope, on a supported system:
 
 - reading a file or variable that Wyatt hides
+- getting a value of a private file to the model or over the network, in any way
+  that is not a [known limit](docs/PRIVATE.md#known-limits)
+- a value from a private file running as part of a command Wyatt filled in
 - sending data out from a session or command where Wyatt cut the network
 - changing the agent's settings or hooks, or Wyatt's own files
 - clearing a label without the user
 - making Wyatt allow a call because it crashed, hung or could not decide
 
 Out of scope: root on the machine, a compromised kernel, secrets typed into the
-chat, source code that is not secret, and harm that needs no secret, such as
+chat, source code that is not secret or private, and harm that needs no secret, such as
 deleting the project. See [docs/DESIGN.md](docs/DESIGN.md) for the full design
 and [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for what is not covered.
 
