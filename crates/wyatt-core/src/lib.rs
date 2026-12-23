@@ -16,6 +16,6 @@ pub mod policy;
 pub mod session;
 pub mod units;
 
-pub use engine::{Code, Decision, Request, Verdict, decide};
+pub use engine::{Code, Decision, Overlay, Request, Verdict, decide, overlay};
 pub use policy::{Policy, PolicyError, PolicyErrors};
 pub use session::{RateState, Session};
