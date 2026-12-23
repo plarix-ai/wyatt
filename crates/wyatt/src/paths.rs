@@ -43,6 +43,19 @@ pub fn managed_settings() -> PathBuf {
     Path::new(dir).join("managed-settings.json")
 }
 
+/// The path with `.` and `..` folded by name alone, as a person reads it.
+pub fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(out.pop()),
+            Component::CurDir => {}
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
 /// The path the kernel would reach: symlinks followed and `.` and `..` folded,
 /// also for a file that does not exist yet.
 pub fn canonical(path: &Path) -> PathBuf {

@@ -38,7 +38,11 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("wyatt-init-{name}-{}", std::process::id()));
+        Dir::under(&std::env::temp_dir(), name)
+    }
+
+    fn under(base: &Path, name: &str) -> Dir {
+        let d = base.join(format!("wyatt-init-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         for sub in ["home/.claude", "tmp", "bin"] {
             fs::create_dir_all(d.join(sub)).unwrap();
@@ -173,7 +177,8 @@ fn copy_binary(to: &Path) {
 
 #[test]
 fn managed_settings_need_a_binary_the_agent_cannot_replace() {
-    let d = Dir::new("managed");
+    // Copies of the binary go to a disk, not to a small /tmp.
+    let d = Dir::under(Path::new("/var/tmp"), "managed");
     let settings = d.path("managed-settings.json");
     fs::write(&settings, "{\n  \"env\": {}\n}\n").unwrap();
     let managed = |program: &Path, extra: &[&str]| {

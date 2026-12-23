@@ -529,3 +529,42 @@ fn the_command_line_stays_short_when_there_are_many_memory_files() {
     assert!(line.len() < 4000, "{} bytes", line.len());
     assert!(w.shell(&line).status.success());
 }
+
+#[test]
+fn a_secret_name_or_a_secret_target_denies() {
+    let w = World::new("links");
+    w.write("home/proj/notes.txt", "x");
+    symlink(w.path("home/proj/notes.txt"), w.path("home/proj/.env.local")).unwrap();
+    symlink(w.path("home/.ssh/id_rsa"), w.path("home/proj/readme")).unwrap();
+    for file in [w.proj(".env.local"), w.proj("readme"), w.proj("src/../readme")] {
+        assert_eq!(w.verdict("s", "Read", json!({ "file_path": file })), "deny", "{file}");
+    }
+}
+
+#[test]
+fn only_this_sessions_tool_results_can_be_read() {
+    let w = World::new("results");
+    let project = w.path("home/.claude/projects/-p");
+    for (dir, content) in [("s/tool-results", "own-output"), ("other/tool-results", SECRET)] {
+        fs::create_dir_all(project.join(dir)).unwrap();
+        fs::write(project.join(dir).join("a.txt"), content).unwrap();
+    }
+    let transcript = project.join("s.jsonl");
+    fs::write(&transcript, SECRET).unwrap();
+    let own = project.join("s/tool-results/a.txt");
+    let other = project.join("other/tool-results/a.txt");
+    let pre = |tool: &str, input: Value| {
+        let extra = json!({ "tool_name": tool, "tool_input": input, "transcript_path": transcript });
+        w.event("s", "PreToolUse", extra)["hookSpecificOutput"].clone()
+    };
+    let read = |file: &Path| pre("Read", json!({ "file_path": file }))["permissionDecision"].clone();
+    assert_eq!(read(&own), "allow");
+    assert_eq!(read(&transcript), "deny");
+    assert_eq!(read(&other), "deny");
+
+    let command = format!("cat {} {} {}", own.display(), transcript.display(), other.display());
+    let out = pre("Bash", json!({ "command": command }));
+    let o = w.shell(out["updatedInput"]["command"].as_str().unwrap());
+    let t = text(&o);
+    assert!(t.contains("own-output") && !t.contains(SECRET), "{t}");
+}

@@ -66,6 +66,7 @@ struct Event {
     error: Value,
     source: String,
     file_path: Option<PathBuf>,
+    transcript_path: Option<PathBuf>,
 }
 
 /// Returns the process exit code: 0, or 2 to block a tool call.
@@ -200,8 +201,20 @@ impl Hook {
         control_name || path.ends_with(".mcp.json") || self.controls().iter().any(|c| path.starts_with(c))
     }
 
-    /// Every path a tool input names, resolved as the tool would open it.
-    fn named_paths(&self) -> Vec<PathBuf> {
+    /// Where Claude Code puts the large outputs of this session, which it then
+    /// asks the model to read. The rest of the transcripts stays hidden.
+    fn tool_results(&self) -> Option<PathBuf> {
+        let transcript = self.event.transcript_path.as_ref()?;
+        if transcript.file_stem()? != self.event.session_id.as_str() {
+            return None;
+        }
+        let dir = paths::canonical(&transcript.with_extension("").join("tool-results"));
+        let projects = |d: PathBuf| paths::canonical(&d.join("projects"));
+        paths::claude_dirs().into_iter().any(|d| dir.starts_with(projects(d))).then_some(dir)
+    }
+
+    /// Every path a tool input names: as written, and as the tool would open it.
+    fn named_paths(&self) -> Vec<(PathBuf, PathBuf)> {
         fn strings<'a>(v: &'a Value, key: &str, out: &mut Vec<(&'a str, bool)>) {
             match v {
                 Value::String(s) if s.len() < 4096 && !s.contains(['\n', '\0']) => {
@@ -233,7 +246,7 @@ impl Hook {
                     None if s.starts_with('/') || is_path => self.event.cwd.join(s),
                     None => return None,
                 };
-                Some(paths::canonical(&path))
+                Some((paths::lexical(&path), paths::canonical(&path)))
             })
             .collect()
     }
@@ -245,7 +258,7 @@ impl Hook {
         let shown = |p: &Path| Some(p.display().to_string());
         let mut facts = Facts::default();
         if let Some(command) = guard::shell_command(tool, &self.event.tool_input) {
-            facts.brokered = broker::parse(command, &self.home).is_some();
+            facts.brokered = broker::parse_in(command, &self.home, &self.event.cwd).is_some();
             let mentions = |p: &&&Path| {
                 let relative = p.strip_prefix(&self.project).unwrap_or(p);
                 command.contains(&*relative.to_string_lossy())
@@ -255,18 +268,21 @@ impl Hook {
             let mut named = self.named_paths();
             if tool == "Grep" {
                 if named.is_empty() {
-                    named.push(paths::canonical(&self.event.cwd));
+                    named.push((self.event.cwd.clone(), paths::canonical(&self.event.cwd)));
                 }
                 // A search reads everything below its root.
-                let inside = |p: &Path| named.iter().any(|n| p.starts_with(n));
+                let inside = |p: &Path| named.iter().any(|n| p.starts_with(&n.1));
                 facts.secret_path = secrets.hide.iter().find(|h| h.exists() && inside(h)).and_then(|h| shown(h));
                 facts.reads_untrusted = untrusted.iter().find(|p| inside(p)).and_then(|p| shown(p));
             }
-            for path in &named {
-                if self.holds_secret(path, config, secrets) {
+            let results = self.tool_results().filter(|_| tool == "Read");
+            for (written, path) in &named {
+                let own_output = results.as_ref().is_some_and(|r| path.starts_with(r));
+                let secret = |p: &PathBuf| self.holds_secret(p, config, secrets);
+                if !own_output && (secret(written) || secret(path)) {
                     facts.secret_path = shown(path);
                 }
-                if self.is_protected(path) {
+                if self.is_protected(written) || self.is_protected(path) {
                     facts.protected_path = shown(path);
                 }
                 if tool == "Read" && untrusted.contains(&path.as_path()) {
@@ -439,8 +455,12 @@ impl Hook {
         if !self.session.has(UNTRUSTED) || !matches!(self.event.tool_name.as_str(), "Write" | "Edit" | "NotebookEdit") {
             return Ok(());
         }
-        let memory: Vec<String> =
-            self.named_paths().iter().filter(|p| self.is_memory(p)).map(|p| p.to_string_lossy().into_owned()).collect();
+        let memory: Vec<String> = self
+            .named_paths()
+            .iter()
+            .filter(|p| self.is_memory(&p.1))
+            .map(|p| p.1.to_string_lossy().into_owned())
+            .collect();
         let reason = format!("written by untrusted session {}", self.event.session_id);
         self.label_files(&memory.iter().collect::<Vec<_>>(), UNTRUSTED, &reason)
     }
@@ -519,11 +539,14 @@ impl Hook {
         let command = self.event.tool_input["command"].as_str().unwrap_or_default();
         let writable = self.writable(config)?;
         let mut hide = outermost(secrets.hide.clone());
+        if let Some(results) = self.tool_results() {
+            hide = open_up(hide, &results)?;
+        }
         let mut keep_env = config.keep_env.clone();
         let mut net = !self.session.has(SECRET);
         let mut env_files = Vec::new();
         let brokered = match run {
-            Run::Brokered => broker::parse(command, &self.home),
+            Run::Brokered => broker::parse_in(command, &self.home, &self.event.cwd),
             _ => None,
         };
         if let Some(b) = &brokered {
@@ -554,11 +577,11 @@ impl Hook {
         for name in keep_env {
             args.extend(["--keep-env".into(), name.into()]);
         }
-        args.push("--".into());
         if let Some(b) = brokered {
-            args.extend(b.argv.into_iter().map(OsString::from));
+            args.extend(brokered_tail(b, command));
             return Ok(shell_line(&args));
         }
+        args.push("--".into());
         let inner = match run {
             Run::Secrets(inner) => inner,
             _ => command,
@@ -681,6 +704,46 @@ fn dlp() -> anyhow::Result<Dlp> {
 /// Detectors whose match is a credential for certain, not a guess by name.
 fn is_high_confidence(detector: &str) -> bool {
     !matches!(detector, "secret_assignment" | "card_number" | "jwt" | "connection_string")
+}
+
+/// How a brokered command enters `wyatt exec`. No secret goes into it.
+fn brokered_tail(brokered: broker::Brokered, _command: &str) -> Vec<OsString> {
+    std::iter::once("--".to_string()).chain(brokered.argv).map(OsString::from).collect()
+}
+
+/// Above this the command line gets too long, and the directory stays hidden.
+const OPENED_LIMIT: usize = 60_000;
+
+/// Makes `keep` readable inside a hidden directory: hides what lies next to the
+/// way down to it instead of the whole.
+fn open_up(hide: Vec<PathBuf>, keep: &Path) -> io::Result<Vec<PathBuf>> {
+    if !keep.is_dir() {
+        return Ok(hide);
+    }
+    let mut out = Vec::new();
+    for hidden in hide {
+        let Some(below) = keep.strip_prefix(&hidden).ok().filter(|b| !b.as_os_str().is_empty()) else {
+            out.push(hidden);
+            continue;
+        };
+        let mut beside = Vec::new();
+        let mut dir = hidden.clone();
+        for step in below.iter() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_name() != step {
+                    beside.push(entry.path());
+                }
+            }
+            dir.push(step);
+        }
+        if beside.iter().map(|p| p.as_os_str().len()).sum::<usize>() < OPENED_LIMIT {
+            out.extend(beside);
+        } else {
+            out.push(hidden);
+        }
+    }
+    Ok(out)
 }
 
 /// Drops paths that lie inside another path of the list.
