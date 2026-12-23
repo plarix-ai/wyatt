@@ -1,11 +1,15 @@
 //! The kernel side of Wyatt: confine this process, then exec the command.
 //!
-//! Three kernel features do the work, and none of them needs root:
+//! Kernel features do the work, and none of them needs root:
 //!
 //! - A mount namespace puts an unreadable blank over every hidden path, so
 //!   the bytes are gone no matter which program asks for them. Landlock alone
 //!   cannot do this: it only grants, so it cannot carve `.env` out of a
 //!   project directory the command must read.
+//! - The same namespace makes every mount read-only except the writable
+//!   directories, and pins the directories above a hidden or protected path so
+//!   they cannot be renamed out from under it.
+//! - A PID namespace with its own /proc hides every outside process.
 //! - Landlock limits writes to the listed directories, blocks connections to
 //!   Unix sockets made outside the sandbox (ABI 9), and forbids every later
 //!   mount or unmount, so the blanks cannot be taken off again.
@@ -14,12 +18,15 @@
 //!
 //! Any step that fails is an error, and the command does not run.
 
+mod pidns;
+
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::{Spec, ctx, resolve};
@@ -27,8 +34,15 @@ use super::{Spec, ctx, resolve};
 /// Sockets that run commands or hand out credentials on behalf of the user.
 /// Landlock blocks all outside sockets from ABI 9; these are hidden as well,
 /// for older kernels.
-const SOCKETS: &[&str] =
-    &["/run/dbus", "/run/docker.sock", "/run/containerd", "/run/podman", "/run/snapd.sock", "/tmp/.X11-unix"];
+const SOCKETS: &[&str] = &[
+    "/run/dbus",
+    "/run/docker.sock",
+    "/run/containerd",
+    "/run/podman",
+    "/run/snapd.sock",
+    "/run/WSL",
+    "/tmp/.X11-unix",
+];
 
 /// Devices a normal command writes to. Terminals are left out: a command that
 /// can write to the user's terminal can send it escape sequences.
@@ -70,36 +84,164 @@ fn mount(source: &Path, target: &Path, fstype: &str, flags: libc::c_ulong, data:
     cvt(r.into()).map(drop).map_err(ctx(format_args!("mounting over {}", target.display())))
 }
 
-/// Remounts the bind mount at `p` read-only. The kernel refuses to clear flags
-/// the original mount had, so they are read back and kept.
-fn remount_read_only(p: &Path) -> io::Result<()> {
-    let c = cstr(p)?;
-    // SAFETY: statvfs is plain old data, and `c` outlives the call.
-    let now = unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        cvt(libc::statvfs(c.as_ptr(), &mut s).into())?;
-        s.f_flag
+#[repr(C)]
+struct MountAttr {
+    set: u64,
+    clear: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+/// Turns the read-only flag of the mount at `p` on or off, in one call for its
+/// submounts too when `recursive`.
+fn set_read_only(p: &Path, on: bool, recursive: bool) -> io::Result<()> {
+    const RDONLY: u64 = 1;
+    let attr = MountAttr {
+        set: if on { RDONLY } else { 0 },
+        clear: if on { 0 } else { RDONLY },
+        propagation: 0,
+        userns_fd: 0,
     };
-    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY;
-    for (st, ms) in [
-        (libc::ST_NOSUID, libc::MS_NOSUID),
-        (libc::ST_NODEV, libc::MS_NODEV),
-        (libc::ST_NOEXEC, libc::MS_NOEXEC),
-        (libc::ST_NOATIME, libc::MS_NOATIME),
-        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-        (libc::ST_RELATIME, libc::MS_RELATIME),
-    ] {
-        if now & st != 0 {
-            flags |= ms;
+    let flags = if recursive { libc::AT_RECURSIVE } else { 0 };
+    let c = cstr(p)?;
+    // SAFETY: a NUL-terminated path and an initialised attribute of the given size.
+    let r = unsafe {
+        let size = std::mem::size_of::<MountAttr>();
+        libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, c.as_ptr(), flags, &raw const attr, size)
+    };
+    cvt(r).map(drop).map_err(ctx(format_args!("read-only flag of {}", p.display())))
+}
+
+fn bind(p: &Path) -> io::Result<()> {
+    mount(p, p, "", libc::MS_BIND | libc::MS_REC, "")
+}
+
+/// Makes every mount read-only except the writable paths.
+fn read_only_except(write: &[PathBuf]) -> io::Result<()> {
+    for p in write {
+        bind(p)?;
+    }
+    set_read_only(Path::new("/"), true, true)?;
+    for p in write {
+        // A submount the user mounted read-only is locked that way and makes
+        // the recursive call fail; so does a path that was read-only already.
+        match set_read_only(p, false, true).or_else(|_| set_read_only(p, false, false)) {
+            Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return Err(e),
+            _ => {}
         }
     }
-    mount(Path::new("none"), p, "", flags, "")
+    Ok(())
+}
+
+/// Bind mounts a symlink onto itself, so it cannot be removed or replaced.
+fn pin_link(p: &Path) -> io::Result<()> {
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 4;
+    let c = cstr(p)?;
+    let flags = OPEN_TREE_CLONE | libc::O_CLOEXEC as libc::c_uint | libc::AT_SYMLINK_NOFOLLOW as libc::c_uint;
+    // SAFETY: NUL-terminated paths; the returned descriptor is ours.
+    unsafe {
+        let fd = cvt(libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, c.as_ptr(), flags))?;
+        let tree = OwnedFd::from_raw_fd(fd as RawFd);
+        let (empty, to) = (c"".as_ptr(), c.as_ptr());
+        let from = tree.as_raw_fd();
+        cvt(libc::syscall(libc::SYS_move_mount, from, empty, libc::AT_FDCWD, to, MOVE_MOUNT_F_EMPTY_PATH))
+    }
+    .map(drop)
+    .map_err(ctx(format_args!("pinning the link {}", p.display())))
+}
+
+/// What must become a mount point so that no hidden or protected path can be
+/// renamed away: the directories above it that the command could rename, and
+/// the symlinks on the way to it that it could replace.
+fn pins(paths: &[&PathBuf], write: &[PathBuf]) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+    let inside = |p: &Path| write.iter().any(|w| p != w && p.starts_with(w));
+    let (mut dirs, mut links) = (BTreeSet::new(), BTreeSet::new());
+    for p in paths {
+        for part in p.ancestors() {
+            if !fs::symlink_metadata(part).is_ok_and(|m| m.is_symlink()) {
+                continue;
+            }
+            let (Some(parent), Some(name)) = (part.parent(), part.file_name()) else { continue };
+            let link = fs::canonicalize(parent).map_err(ctx(parent.display()))?.join(name);
+            if inside(&link) {
+                dirs.extend(link.ancestors().skip(1).filter(|a| inside(a)).map(Path::to_path_buf));
+                links.insert(link);
+            }
+        }
+        for real in resolve(std::slice::from_ref(*p))? {
+            dirs.extend(real.ancestors().skip(1).filter(|a| inside(a)).map(Path::to_path_buf));
+        }
+    }
+    Ok((dirs, links))
+}
+
+/// A hard link is a second name no mount over the first one covers. Every name
+/// of a hidden or protected file must be in the list, or nothing runs.
+fn refuse_hard_links(paths: &[&PathBuf]) -> io::Result<()> {
+    let mut seen: HashMap<(u64, u64), (u64, u64, PathBuf)> = HashMap::new();
+    let mut note = |p: PathBuf, m: fs::Metadata| {
+        if m.is_file() && m.nlink() > 1 {
+            seen.entry((m.dev(), m.ino())).or_insert((m.nlink(), 0, p)).1 += 1;
+        }
+    };
+    for p in paths {
+        let m = fs::metadata(p).map_err(ctx(p.display()))?;
+        if !m.is_dir() {
+            note((*p).clone(), m);
+            continue;
+        }
+        // One level: the key files of ~/.ssh, ~/.aws and the like.
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            if let Ok(m) = e.metadata() {
+                note(e.path(), m);
+            }
+        }
+    }
+    match seen.into_values().find(|(links, names, _)| links > names) {
+        Some((_, _, p)) => Err(io::Error::other(format!(
+            "{} has another hard link that cannot be hidden; delete the extra name (find / -samefile)",
+            p.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Where SSH agents listen. Landlock covers them from ABI 9 on.
+fn agent_sockets() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).into_iter().collect();
+    let tmp = fs::read_dir("/tmp").into_iter().flatten().flatten();
+    out.extend(tmp.filter(|e| e.file_name().as_bytes().starts_with(b"ssh-")).map(|e| e.path()));
+    out
+}
+
+/// Keys the user's session holds are readable by every process in it.
+fn new_session_keyring() -> io::Result<()> {
+    const JOIN_SESSION_KEYRING: libc::c_int = 1;
+    // SAFETY: a null name asks for a new anonymous keyring.
+    let r = unsafe { libc::syscall(libc::SYS_keyctl, JOIN_SESSION_KEYRING, 0usize) };
+    match cvt(r) {
+        // No keyrings at all, or a container that blocks the call: nothing to read.
+        Err(e) if !matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => Err(ctx("session keyring")(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Only the standard streams and descriptor 9, where the hook's wrapper takes
+/// the working directory, reach the command.
+fn close_other_descriptors() -> io::Result<()> {
+    const CLOEXEC: libc::c_uint = 4;
+    for (first, last) in [(3u32, 8u32), (10, u32::MAX)] {
+        // SAFETY: integer arguments only.
+        cvt(unsafe { libc::syscall(libc::SYS_close_range, first, last, CLOEXEC) }).map_err(ctx("close_range"))?;
+    }
+    Ok(())
 }
 
 fn new_namespaces(net: bool) -> io::Result<()> {
     // SAFETY: getuid, getgid and unshare take no pointers. The process has one thread.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC;
+    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWPID;
     if !net {
         flags |= libc::CLONE_NEWNET;
     }
@@ -107,7 +249,7 @@ fn new_namespaces(net: bool) -> io::Result<()> {
     fs::write("/proc/self/setgroups", "deny").map_err(ctx("setgroups"))?;
     fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).map_err(ctx("uid_map"))?;
     fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).map_err(ctx("gid_map"))?;
-    mount(Path::new("none"), Path::new("/"), "", libc::MS_REC | libc::MS_SLAVE, "").map_err(|e| {
+    mount(Path::new("none"), Path::new("/"), "", libc::MS_REC | libc::MS_PRIVATE, "").map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
@@ -202,6 +344,8 @@ fn landlock(write: &[PathBuf]) -> io::Result<()> {
 
 /// Confines the calling process for good. `state` is Wyatt's own directory; it
 /// is always hidden, so a command cannot read the audit key or edit the log.
+///
+/// Returns in a child process: the caller of `wyatt exec` waits outside.
 pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     let cwd = std::env::current_dir().map_err(ctx("current directory"))?;
     let blank = blank(state)?;
@@ -211,26 +355,46 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     let mut hide = spec.hide.clone();
     hide.push(state.to_path_buf());
     hide.extend(SOCKETS.iter().map(PathBuf::from));
+    hide.extend(agent_sockets());
     hide.extend([format!("/run/user/{uid}"), format!("/tmp/tmux-{uid}")].map(PathBuf::from));
-    let (hide, protect) = (resolve(&hide)?, resolve(&spec.protect)?);
+    let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).collect();
+    let (hidden, protect, write) = (resolve(&hide)?, resolve(&spec.protect)?, resolve(&spec.write)?);
+    if let Some(p) = hidden.iter().find(|p| cwd.starts_with(p)) {
+        let msg = format!("the current directory is inside the hidden path {}", p.display());
+        return Err(io::Error::other(msg));
+    }
+    let (pinned, links) = pins(&given, &write)?;
+    refuse_hard_links(&hidden.iter().chain(&protect).collect::<Vec<_>>())?;
 
     new_namespaces(spec.net)?;
     if !spec.net {
         loopback_up().map_err(ctx("loopback"))?;
     }
+    read_only_except(&write)?;
+    for p in &pinned {
+        bind(p)?;
+    }
+    for p in &links {
+        pin_link(p)?;
+    }
     for p in &protect {
-        mount(p, p, "", libc::MS_BIND | libc::MS_REC, "")?;
-        remount_read_only(p)?;
+        bind(p)?;
+        set_read_only(p, true, true)?;
     }
     // Files first: the blank lives in the state directory, which is hidden too.
-    let (dirs, files): (Vec<_>, Vec<_>) = hide.iter().partition(|p| p.is_dir());
+    let (dirs, files): (Vec<_>, Vec<_>) = hidden.iter().partition(|p| p.is_dir());
     for p in files {
         mount(&blank, p, "", libc::MS_BIND, "")?;
-        remount_read_only(p)?;
+        set_read_only(p, true, false)?;
     }
     for p in dirs {
         let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
         mount(Path::new("wyatt"), p, "tmpfs", flags, "mode=000,size=4k")?;
+    }
+    // Shared memory of its own, unless the work itself lives there.
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() && !write.iter().chain([&cwd]).any(|p| p.starts_with(shm)) {
+        mount(Path::new("wyatt"), shm, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, "mode=1777")?;
     }
     // A private set of terminals: the user's own ones disappear from /dev/pts.
     let pts = Path::new("/dev/pts");
@@ -238,7 +402,10 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         mount(Path::new("devpts"), pts, "devpts", libc::MS_NOSUID | libc::MS_NOEXEC, "newinstance,ptmxmode=0666")?;
         mount(&pts.join("ptmx"), Path::new("/dev/ptmx"), "", libc::MS_BIND, "")?;
     }
+    new_session_keyring()?;
+    pidns::enter()?;
     // Step back in through the new mounts, not through the old directory handle.
     std::env::set_current_dir(&cwd).map_err(ctx(cwd.display()))?;
+    close_other_descriptors()?;
     landlock(&spec.write)
 }
