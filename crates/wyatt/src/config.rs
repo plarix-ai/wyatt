@@ -21,6 +21,7 @@ struct Raw {
     write: Vec<String>,
     trusted_mcp: Vec<String>,
     keep_env: Vec<String>,
+    private: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -30,6 +31,39 @@ pub struct Config {
     pub write: Vec<Pattern>,
     pub trusted_mcp: Vec<String>,
     pub keep_env: Vec<String>,
+    pub private: Vec<Pattern>,
+}
+
+impl Config {
+    /// Whether the agent may use this file but not see its values. A file that
+    /// is also secret stays hidden: `private` never opens anything.
+    pub fn is_private(&self, path: &Path) -> bool {
+        self.private.iter().any(|p| p.covers(path))
+    }
+
+    /// The private files that exist now.
+    pub fn private_files(&self) -> io::Result<Vec<PathBuf>> {
+        let mut named = Vec::new();
+        for p in &self.private {
+            p.expand(&mut named)?;
+        }
+        let mut out = Vec::new();
+        for path in named {
+            if path.is_dir() {
+                walk(&path, &mut |p, is_dir| {
+                    if !is_dir {
+                        out.push(p.to_path_buf());
+                    }
+                    true
+                })?;
+            } else if path.exists() {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
 }
 
 /// One entry of a path list. `~/` is the home directory and a relative entry
@@ -138,6 +172,7 @@ fn parse(text: &str, home: &Path, project: &Path) -> anyhow::Result<Config> {
         write: patterns("write", &raw.write, home, project)?,
         trusted_mcp: names("trusted_mcp", raw.trusted_mcp, "_-.")?,
         keep_env: names("keep_env", raw.keep_env, "_")?,
+        private: patterns("private", &raw.private, home, project)?,
     })
 }
 
