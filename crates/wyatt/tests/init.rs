@@ -1,7 +1,7 @@
 //! `wyatt init claude` and `uninstall` on real files.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -171,8 +171,9 @@ fn nothing_is_installed_where_the_sandbox_cannot_run() {
 
 /// A copy of the binary at `to`, the way a person would install it.
 fn copy_binary(to: &Path) {
-    fs::copy(WYATT, to).unwrap();
-    fs::set_permissions(to, fs::Permissions::from_mode(0o755)).unwrap();
+    // By another process: a test running beside this one could otherwise hold
+    // the file open for writing when it is started.
+    assert!(Command::new("install").args(["-m", "755", WYATT]).arg(to).status().unwrap().success());
 }
 
 #[test]
