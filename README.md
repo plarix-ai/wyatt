@@ -109,6 +109,7 @@ Tools your own code runs (`delegate` and `mcp` drivers) get the policy check, DL
 | `wyatt check` | Validates and lints a policy: unknown names, impossible conditions, rules another rule always overrides, broad allows |
 | `wyatt test` | Runs YAML test cases, including multi-step sessions and fixed times; exits 1 on a wrong verdict |
 | `wyatt eval` | Decides one call and shows every rule that matched or why it did not |
+| `wyatt exec` | Runs a command that cannot read the files you hide, write outside the directories you list, or (with `--no-net`) reach the network |
 | `wyatt serve` | Runs the daemon |
 | `wyatt status`, `sessions` | What the daemon is doing |
 | `wyatt approvals`, `approve`, `deny` | The approval queue |

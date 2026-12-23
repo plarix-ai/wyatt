@@ -6,6 +6,7 @@ mod drivers;
 mod paths;
 mod peer;
 mod proto;
+mod sandbox;
 mod server;
 mod term;
 
@@ -89,6 +90,33 @@ enum Cmd {
     },
     /// Make a random agent token and the hash to put in the policy.
     Token,
+    /// Run a command that cannot read your secrets.
+    ///
+    /// The kernel enforces every limit, for the command and all its children.
+    /// Exits 125 without running it if any limit cannot be set up.
+    Exec {
+        /// File or directory the command must not read. Skipped if missing.
+        #[arg(long, value_name = "PATH")]
+        hide: Vec<PathBuf>,
+        /// Path that stays read-only even inside a --write directory.
+        #[arg(long, value_name = "PATH")]
+        protect: Vec<PathBuf>,
+        /// Directory the command may write to. Everything else is read-only.
+        #[arg(long, value_name = "PATH")]
+        write: Vec<PathBuf>,
+        /// Cut the network. Only loopback inside the sandbox is left.
+        #[arg(long)]
+        no_net: bool,
+        /// Pass this variable on even though its name looks like a secret.
+        #[arg(long, value_name = "NAME")]
+        keep_env: Vec<String>,
+        /// State directory [env: WYATT_STATE]
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// The command and its arguments.
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Hook into an agent runtime that has a hook system.
     Hook {
         #[command(subcommand)]
@@ -249,6 +277,10 @@ fn main() -> ExitCode {
         Cmd::Bench { tool, args, agent, policy, n } => ok(json_arg(&args)
             .and_then(|args| cmd::policy::bench(&policy.unwrap_or_else(paths::policy), &agent, &tool, args, n.max(1)))),
         Cmd::Token => ok(cmd::policy::token()),
+        Cmd::Exec { hide, protect, write, no_net, keep_env, state, command } => {
+            let spec = sandbox::Spec { hide, protect, write, net: !no_net };
+            Ok(ExitCode::from(cmd::exec::run(&spec, &state.unwrap_or_else(paths::state_dir), &keep_env, &command)))
+        }
         Cmd::Hook { cmd: HookCmd::ClaudeCode { agent, socket, auto_allow, print_settings } } => {
             if print_settings {
                 println!("{}", cmd::hook::settings());
