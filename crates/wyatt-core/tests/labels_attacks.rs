@@ -1,0 +1,125 @@
+//! Attacks on the labels: random tables and texts, and outputs made to leak.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use wyatt_core::labels::{Cells, Form, Masker, Seen, Vault, as_is};
+
+const HOSTILE: &[&str] = &[
+    "Şükrü Ağaoğlu",
+    "İpek Işık",
+    "O'Brien",
+    "Müller-Lüdenscheidt",
+    "محمد عبد الله",
+    "王小明",
+    "Zoe\u{308} Ange",
+    "[[NAME_1]]",
+    "[[RESULT_2]]",
+    "x [[EMAIL_4294967295]] y",
+    ".*+?^${}()|[]\\",
+    "a,b\"c",
+    "marta.vexley@example.com",
+    "DE89370400440532013000",
+    "+49 170 1234567",
+    "1840.50",
+    "Mar\u{200b}ta",
+    "  ",
+    "",
+    "Ada",
+    "line",
+    "name",
+    "😀 Kim",
+];
+const GLUE: &[&str] = &[
+    " ", ",", "\n", "\t", "_", "-", ".", "'", "\"", "[[", "]]", "@", "+", "\u{301}", "\u{200b}", "\x1b[31m", "é", "7",
+];
+
+/// xorshift: the same cases every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+
+    fn value(&mut self) -> String {
+        match self.below(3) {
+            0 => (0..self.below(4) + 1)
+                .map(|_| if self.below(2) == 0 { self.pick(HOSTILE) } else { self.pick(GLUE) })
+                .collect(),
+            1 => {
+                (0..self.below(12) + 1).map(|_| char::from_u32(self.below(0x3000) as u32 + 32).unwrap_or('x')).collect()
+            }
+            _ => self.pick(HOSTILE).into(),
+        }
+    }
+}
+
+fn labels() -> &'static Regex {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[[A-Z][A-Z0-9_]*_[0-9]+\]\]").unwrap());
+    &LABEL
+}
+
+/// The words of `text` outside its labels.
+fn words(text: &str) -> HashSet<String> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*|[\p{L}\p{M}\p{N}_]+").unwrap());
+    let bare = labels().replace_all(text, " ");
+    TOKEN.find_iter(&bare).map(|m| m.as_str().to_lowercase()).collect()
+}
+
+fn csv(rows: &[Vec<String>]) -> String {
+    let mut w = csv::Writer::from_writer(Vec::new());
+    w.write_record(["id", "name", "note"]).unwrap();
+    for row in rows {
+        w.write_record(row).unwrap();
+    }
+    String::from_utf8(w.into_inner().unwrap()).unwrap()
+}
+
+#[test]
+fn random_tables_show_no_cell_and_come_back_exactly() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for case in 0..1500 {
+        let rows: Vec<Vec<String>> = (0..rng.below(4) + 1).map(|_| (0..3).map(|_| rng.value()).collect()).collect();
+        let table = csv(&rows);
+        let mut cells = Cells::default();
+        cells.read("t.csv", &table);
+        let mut vault = Vault::default();
+        let masker = Masker::new(&cells, &vault);
+        let mut seen = Seen::default();
+        seen.command("cat t.csv");
+
+        let out = masker.mask_output(&mut vault, &table, Form::Table, &seen);
+        let shown = words(&out);
+        for cell in rows.iter().flatten().filter(|c| !labels().is_match(c)) {
+            for word in words(cell) {
+                let known = ["cat", "t", "csv", "id", "name", "note"].contains(&word.as_str());
+                assert!(known || !shown.contains(&word), "case {case}: {word:?} of {cell:?} in {out:?}");
+            }
+        }
+        assert_eq!(vault.reveal(&out, as_is), table, "case {case}: {out:?}");
+        assert_eq!(masker.mask_output(&mut vault, &out, Form::Table, &seen), out, "case {case}");
+    }
+}
+
+#[test]
+fn a_very_long_line_is_fine() {
+    let mut cells = Cells::default();
+    cells.read("t.csv", "id,name\n1,Marta Vexley\n");
+    let mut vault = Vault::default();
+    let masker = Masker::new(&cells, &vault);
+    for line in ["Marta Vexley ".repeat(80_000), "a1 [".repeat(250_000), "é".repeat(500_000)] {
+        let out = masker.mask_output(&mut vault, &line, Form::Table, &Seen::default());
+        assert!(!out.contains("Marta"));
+        assert_eq!(vault.reveal(&out, as_is), line);
+        masker.text(&mut vault, &line);
+    }
+}

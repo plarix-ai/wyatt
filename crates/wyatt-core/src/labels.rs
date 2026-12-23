@@ -74,13 +74,19 @@ impl From<Stored> for Vault {
         let mut vault = Vault { stored, ..Vault::default() };
         for (label, value) in &vault.stored.labels {
             vault.by_value.insert(value.clone(), label.clone());
-            if let Some((kind, n)) = label.rsplit_once('_') {
-                let last = vault.last.entry(kind.into()).or_default();
-                *last = (*last).max(n.parse().unwrap_or(0));
-            }
+            count(&mut vault.last, label);
         }
         vault
     }
+}
+
+/// Keeps `label` from being given out again.
+fn count(last: &mut HashMap<String, u32>, label: &str) {
+    let Some((kind, n)) = label.rsplit_once('_') else { return };
+    // Text can hold any number; one near the limit would overflow the counter.
+    let n = n.parse().ok().filter(|n| *n < u32::MAX / 2).unwrap_or(0);
+    let last = last.entry(kind.into()).or_default();
+    *last = (*last).max(n);
 }
 
 impl From<Vault> for Stored {
@@ -415,6 +421,13 @@ fn reach(value: &str) -> Reach {
 
 /// Runs `change` on the parts of `text` between the labels of this vault.
 fn outside_labels(vault: &mut Vault, text: &str, mut change: impl FnMut(&mut Vault, &str, &mut String)) -> String {
+    // A text may already hold something shaped like a label. It must not come to
+    // stand for another value, or the text would not come back as it was.
+    for c in LABEL.captures_iter(text) {
+        if !vault.stored.labels.contains_key(&c[1]) {
+            count(&mut vault.last, &c[1]);
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     for c in LABEL.captures_iter(text) {
