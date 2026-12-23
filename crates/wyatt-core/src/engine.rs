@@ -294,9 +294,10 @@ pub fn decide(p: &Policy, req: &Request, s: &Session, rates: &RateState, now_ms:
     let mut approvers = BTreeSet::new();
     let mut trace = Vec::new();
     for rule in p.rules.iter().filter(|r| r.targets(&agent.name, req.tool)) {
-        let matched = rule.when.eval(&cx);
+        let any = rule.effect != Effect::Allow;
+        let matched = rule.when.eval(&cx, any);
         if explain {
-            let note = if matched { String::new() } else { rule.when.why_not(&cx).unwrap_or_default() };
+            let note = if matched { String::new() } else { rule.when.why_not(&cx, any).unwrap_or_default() };
             trace.push(Trace { rule: rule.id.clone(), effect: rule.effect.name(), matched, note });
         }
         if !matched {
@@ -374,7 +375,7 @@ pub fn overlay(policy: &Policy, tool: &str, args: &Value, labels: &BTreeSet<Stri
     let rule = policy
         .rules
         .iter()
-        .filter(|r| r.effect != Effect::Allow && r.tools.matches(tool) && r.when.eval(&cx))
+        .filter(|r| r.effect != Effect::Allow && r.tools.matches(tool) && r.when.eval(&cx, true))
         .max_by_key(|r| r.effect)?;
     let verdict = if rule.effect == Effect::Deny { Verdict::Deny } else { Verdict::Approve };
     let reason = rule.reason.clone().unwrap_or_else(|| format!("matched rule `{}`", rule.id));
@@ -580,5 +581,32 @@ limits:
             s.record_success("read_file", &BTreeSet::new(), &["per-session".to_string()]);
         }
         assert_eq!(run(&p, &s, "ops", "read_file", json!({"path": "a"})).code, Code::CallLimit);
+    }
+
+    fn ask(rule: &str, args: Value) -> Option<Verdict> {
+        let src = format!("version: 1\ntools: {{ t: {{ driver: delegate, args: any }} }}\nrules:\n  - {rule}\n");
+        overlay(&Policy::from_yaml(&src).unwrap(), "t", &args, &BTreeSet::new(), 0).map(|o| o.verdict)
+    }
+
+    #[test]
+    fn one_good_list_element_does_not_carry_the_bad_ones() {
+        let not_glob = "{ id: r, approve: t, when: { not: { args.paths: { glob: '/safe/**' } } } }";
+        assert_eq!(ask(not_glob, json!({"paths": ["/safe/a", "/etc/shadow"]})), Some(Verdict::Approve));
+        assert_eq!(ask(not_glob, json!({"paths": ["/safe/a", "/safe/b"]})), None);
+        let p = Policy::from_yaml(
+            "version: 1\nagents: { a: { uid: 1 } }\ntools: { run: { driver: delegate, args: { argv: list } } }\nrules:\n  - { id: r, allow: run, when: { args.argv: { not_in: ['--force'] } } }\n",
+        )
+        .unwrap();
+        let d = run(&p, &Session::default(), "a", "run", json!({"argv": ["--force", "x"]}));
+        assert_eq!(d.verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn a_missing_argument_is_not_equal_to_anything() {
+        for test in ["{ ne: read }", "{ not_in: [read] }", "{ each: { ne: read } }"] {
+            let rule = format!("{{ id: r, deny: t, when: {{ args.mode: {test} }} }}");
+            assert_eq!(ask(&rule, json!({})), Some(Verdict::Deny), "{test}");
+            assert_eq!(ask(&rule, json!({"mode": "read"})), None, "{test}");
+        }
     }
 }

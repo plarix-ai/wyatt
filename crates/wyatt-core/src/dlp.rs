@@ -32,7 +32,8 @@ pub type Findings = BTreeMap<String, usize>;
 const BUILTIN: &[(&str, &str, usize)] = &[
     (
         "private_key",
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+        // The second branch is a key cut off before its END line.
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|(?:\s|\\n|[A-Za-z-]+:[^\n]*\n)*[A-Za-z0-9+/=]{16,}[A-Za-z0-9+/=\s\\]*)",
         0,
     ),
     ("aws_access_key", r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", 0),
@@ -48,10 +49,22 @@ const BUILTIN: &[(&str, &str, usize)] = &[
     ("stripe_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b", 0),
     ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}\b", 0),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", 0),
-    ("connection_string", r"\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@]+:([^\s@/]+)@", 1),
+    // A password may hold `/` only if what precedes it is not a port number.
+    (
+        "connection_string",
+        r#"(?i)\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@"']*:([^\s/"']+|[^\s/"']*[^\s/"'0-9][^\s/"']*/[^\s"']+)@"#,
+        1,
+    ),
+    ("bearer_token", r"(?i)\bbearer[ \t]+([A-Za-z0-9._~+/=-]{20,})", 1),
+    // A password of several words, alone on its line.
     (
         "secret_assignment",
-        r#"(?i)(?:\b|_)(?:password|passwd|pwd|secret(?:[_-][a-z0-9_-]*)?|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)\b["']?\s*[:=]\s*("[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;]{3,})"#,
+        r#"(?im)^[ \t-]*(?:export[ \t]+)?[a-z0-9_.-]*(?:passwords?|passwd|passphrase)[ \t]*[:=][ \t]*([^\s"'=(){}\[\]<>$]+(?:[ \t]+[^\s"'=(){}\[\]<>$]+)+)[ \t\r]*$"#,
+        1,
+    ),
+    (
+        "secret_assignment",
+        r#"(?i)(?:(?:\b|_)(?:passwords?|passwd|passphrase|secret(?:[_-][a-z0-9_-]*)?|api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key)|_pwd|(?-i:_TOKEN))\b["']?\s*[:=]\s*("[^"\n]{3,}"|'[^'\n]{3,}'|[^\s"',;](?:;?[^\s"',;]){2,})"#,
         1,
     ),
     ("card_number", r"\b(?:\d[ -]?){12,18}\d\b", 0),
@@ -107,7 +120,7 @@ impl Dlp {
             let mut hits = 0;
             for caps in d.re.captures_iter(&text) {
                 let Some(m) = caps.get(d.group) else { continue };
-                if d.luhn && !luhn(m.as_str()) {
+                if (d.luhn && !luhn(m.as_str())) || (d.name == "secret_assignment" && is_code(m.as_str())) {
                     continue;
                 }
                 out.push_str(&text[last..m.start()]);
@@ -145,6 +158,12 @@ impl Dlp {
             _ => {}
         }
     }
+}
+
+/// `os.environ["X"]` and `read_password()` name a secret, they are not one.
+fn is_code(v: &str) -> bool {
+    let rest = v.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    rest.len() < v.len() && rest.starts_with(['(', '['])
 }
 
 fn luhn(s: &str) -> bool {
@@ -226,5 +245,41 @@ mod tests {
     #[test]
     fn unknown_detector_is_an_error() {
         assert!(Dlp::new(Some(&["nope".to_string()]), &[]).is_err());
+    }
+
+    #[test]
+    fn connection_strings_in_every_shape() {
+        for (input, secret) in [
+            ("redis://:pw12345@h/0", "pw12345"),
+            ("POSTGRES://app:pa55word@db/x", "pa55word"),
+            ("postgres://app:pa/ss@db/x", "pa/ss"),
+            ("postgres://app:p@ss@db/x", "p@ss"),
+        ] {
+            assert_eq!(red(input).0, input.replace(secret, "[REDACTED:connection_string]"));
+        }
+        assert_eq!(red("http://localhost:3000/a@b").0, "http://localhost:3000/a@b");
+    }
+
+    #[test]
+    fn a_private_key_cut_short_is_still_redacted() {
+        let (out, _) = red("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\nabcdefghijkl");
+        assert!(out.contains("[REDACTED:private_key]") && !out.contains("MIIEvQ"), "{out}");
+    }
+
+    #[test]
+    fn assignments_in_every_shape() {
+        for (input, leak) in [
+            ("passwords: hunter2hunter2", "hunter2"),
+            ("api_token: abcdef123456", "abcdef"),
+            ("Authorization: Bearer abcdefghijklmnop1234567890", "abcdefgh"),
+            ("password=ab;cdef-leaks", "cdef"),
+            ("password: correct horse battery staple", "staple"),
+        ] {
+            let out = red(input).0;
+            assert!(!out.contains(leak), "{input} -> {out}");
+        }
+        for fine in ["password = os.environ[\"X\"]", "max_tokens: 4096", "PWD=/home/user/project"] {
+            assert_eq!(red(fine).0, fine);
+        }
     }
 }

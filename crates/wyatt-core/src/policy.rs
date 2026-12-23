@@ -6,6 +6,7 @@ use std::time::Duration;
 use globset::GlobSet;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_yaml_ng::Value as Yaml;
 use sha2::{Digest, Sha256};
 
 use crate::cond::{self, Cond};
@@ -72,7 +73,7 @@ struct RawTool {
     driver: String,
     #[serde(default)]
     description: String,
-    args: Option<Value>,
+    args: Option<Yaml>,
     #[serde(default)]
     labels: Vec<String>,
     timeout: Option<String>,
@@ -135,7 +136,7 @@ struct RawRule {
     deny: Option<OneOrMany>,
     approve: Option<OneOrMany>,
     agents: Option<OneOrMany>,
-    when: Option<Value>,
+    when: Option<Yaml>,
     reason: Option<String>,
     #[serde(default)]
     labels: Vec<String>,
@@ -312,6 +313,18 @@ pub enum ArgType {
 impl ArgType {
     fn parse(s: &str) -> Option<ArgType> {
         serde_json::from_value(Value::String(s.to_string())).ok()
+    }
+
+    fn holds(self, v: &Value) -> bool {
+        match self {
+            ArgType::String | ArgType::Path | ArgType::Url => v.is_string(),
+            ArgType::Int => v.is_i64() || v.is_u64(),
+            ArgType::Number => v.is_number(),
+            ArgType::Bool => v.is_boolean(),
+            ArgType::List => v.is_array(),
+            ArgType::Object => v.is_object(),
+            ArgType::Any => true,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -520,6 +533,12 @@ impl Policy {
     }
 }
 
+/// Conditions and schemas are read as YAML first: its maps refuse duplicate
+/// keys, where a JSON value would keep only the last one.
+fn json(cx: &mut Ctx, at: &str, v: Yaml) -> Option<Value> {
+    serde_json::to_value(v).map_err(|e| cx.err(at, e.to_string())).ok()
+}
+
 fn compile(raw: RawPolicy, digest: String, cx: &mut Ctx) -> Policy {
     if raw.version != 1 {
         cx.err("version", format!("unsupported version {}; this build reads version 1", raw.version));
@@ -599,8 +618,11 @@ fn compile(raw: RawPolicy, digest: String, cx: &mut Ctx) -> Policy {
         });
         let tools_names = cx.take(Names::new(tools_raw.into_vec(), &format!("{at}.{}", effect.name())));
         let agents_names = r.agents.and_then(|a| cx.take(Names::new(a.into_vec(), &format!("{at}.agents"))));
-        let when = match &r.when {
-            Some(v) => cx.take(cond::compile(v, &format!("{at}.when"))).unwrap_or(Cond::True),
+        let when = match r.when {
+            Some(v) => {
+                let at = format!("{at}.when");
+                json(cx, &at, v).and_then(|v| cx.take(cond::compile(&v, &at))).unwrap_or(Cond::True)
+            }
             None => Cond::True,
         };
         if effect == Effect::Deny && !r.labels.is_empty() {
@@ -744,7 +766,7 @@ fn compile_tool(
         })
         .flatten();
 
-    let (args, extra_args) = compile_args(t.args.as_ref(), driver, &method, at, cx);
+    let (args, extra_args) = compile_args(t.args.and_then(|a| json(cx, at, a)).as_ref(), driver, &method, at, cx);
 
     let sandbox = match t.sandbox {
         Some(s) => Sandbox {
@@ -851,6 +873,23 @@ fn compile_args(raw: Option<&Value>, driver: Driver, method: &str, at: &str, cx:
     (Args::Schema(schema), extra)
 }
 
+/// A constraint of the wrong type is an error, not a constraint that is not there.
+fn key<T>(
+    cx: &mut Ctx,
+    at: &str,
+    m: &serde_json::Map<String, Value>,
+    name: &str,
+    want: &str,
+    read: impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    let v = m.get(name)?;
+    let out = read(v);
+    if out.is_none() {
+        cx.err(format!("{at}.{name}"), format!("`{name}` must be {want}, not {v}"));
+    }
+    out
+}
+
 fn compile_arg(spec: &Value, at: &str, cx: &mut Ctx) -> Option<ArgSpec> {
     match spec {
         Value::String(s) => {
@@ -878,11 +917,11 @@ fn compile_arg(spec: &Value, at: &str, cx: &mut Ctx) -> Option<ArgSpec> {
                 cx.err(at, "argument spec needs a valid `type`");
                 return None;
             };
-            let default = m.get("default").cloned();
-            let required = m.get("required").and_then(Value::as_bool).unwrap_or(default.is_none());
-            let max_len = m.get("max_len").and_then(Value::as_u64).map(|n| n as usize);
-            let one_of = m.get("one_of").and_then(Value::as_array).cloned();
-            let pattern = m.get("pattern").and_then(Value::as_str).and_then(|p| {
+            let default = key(cx, at, m, "default", ty.name(), |v| ty.holds(v).then(|| v.clone()));
+            let required = key(cx, at, m, "required", "true or false", Value::as_bool).unwrap_or(default.is_none());
+            let max_len = key(cx, at, m, "max_len", "a whole number", Value::as_u64).map(|n| n as usize);
+            let one_of = key(cx, at, m, "one_of", "a list", |v| v.as_array().cloned());
+            let pattern = key(cx, at, m, "pattern", "a string", |v| v.as_str().map(str::to_owned)).and_then(|p| {
                 cx.take(
                     regex::Regex::new(&format!("^(?:{p})$"))
                         .map_err(|e| PolicyError { at: format!("{at}.pattern"), msg: e.to_string() }),
@@ -980,5 +1019,25 @@ rules:
         assert!(p.agents["a"].admits(&Peer { uid: 8, ..peer.clone() }, Some("tok")).is_err());
         assert!(p.agents["a"].admits(&Peer { exe: Some("/bin/sh".into()), ..peer.clone() }, Some("tok")).is_err());
         assert!(p.agents["b"].admits(&peer, None).is_err());
+    }
+
+    #[test]
+    fn argument_constraints_of_the_wrong_type_are_errors() {
+        for bad in ["one_of: staging", "max_len: '3'", "max_len: -1", "pattern: 5", "required: 'no'", "default: 5"] {
+            let src = format!(
+                "version: 1\ntools: {{ t: {{ driver: delegate, args: {{ a: {{ type: string, {bad} }} }} }} }}\n"
+            );
+            assert!(Policy::from_yaml(&src).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_in_a_condition_are_errors() {
+        let e = Policy::from_yaml(
+            "version: 1\nrules:\n  - { id: r, deny: t, when: { args.mode: read, args.mode: write } }\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("duplicate"), "{e}");
     }
 }

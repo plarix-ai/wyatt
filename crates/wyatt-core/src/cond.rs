@@ -15,9 +15,11 @@
 //! A scalar is shorthand for `eq`, a list for `in`.
 //!
 //! On a list value, an operator that tests one value (glob, regex, prefix, in,
-//! comparisons) holds if any element passes. `each` requires every element to
-//! pass. `eq`, `ne`, `contains*`, `max_len` and `exists` look at the list as a
-//! whole. A missing field fails every test except `exists: false`.
+//! comparisons) takes the strict reading: in a deny or approve rule one
+//! passing element is enough, and under `not` (or in an allow rule) every
+//! element must pass. `each` always requires every element. `eq`, `ne`, `contains*`, `max_len` and `exists` look at the list as a
+//! whole. A missing field passes `ne`, `not_in` and `exists: false`, since it
+//! is equal to nothing, and fails every other test.
 
 use std::borrow::Cow;
 
@@ -263,7 +265,9 @@ fn number(v: &Value, at: &str) -> Result<f64, PolicyError> {
 
 pub fn glob_set(patterns: &[String], separator: bool, at: &str) -> Result<GlobSet, PolicyError> {
     let mut b = GlobSetBuilder::new();
-    for p in patterns {
+    // `dir/**` covers `dir` itself too, or listing the directory slips past a rule on it.
+    let dirs = patterns.iter().filter_map(|p| p.strip_suffix("/**")).filter(|p| separator && !p.is_empty());
+    for p in patterns.iter().map(String::as_str).chain(dirs) {
         let g = GlobBuilder::new(p)
             .literal_separator(separator)
             .backslash_escape(true)
@@ -344,7 +348,8 @@ fn contains(hay: &Value, needle: &Value) -> bool {
     }
 }
 
-pub fn op_matches(op: &Op, v: &Value) -> bool {
+/// `any` says how many elements of a list a one-value test needs.
+fn op_matches(op: &Op, v: &Value, any: bool) -> bool {
     match op {
         Op::Exists(want) => *want,
         Op::Eq(x) => same(v, x),
@@ -359,49 +364,59 @@ pub fn op_matches(op: &Op, v: &Value) -> bool {
             _ => false,
         },
         Op::Each(ops) => match v {
-            Value::Array(items) => items.iter().all(|i| ops.iter().all(|o| op_matches(o, i))),
-            other => ops.iter().all(|o| op_matches(o, other)),
+            Value::Array(items) => items.iter().all(|i| ops.iter().all(|o| op_matches(o, i, any))),
+            other => ops.iter().all(|o| op_matches(o, other, any)),
         },
         scalar => match v {
-            Value::Array(items) => items.iter().any(|i| scalar_match(scalar, i)),
+            Value::Array(items) if any => items.iter().any(|i| scalar_match(scalar, i)),
+            Value::Array(items) => !items.is_empty() && items.iter().all(|i| scalar_match(scalar, i)),
             other => scalar_match(scalar, other),
         },
     }
 }
 
+fn holds_when_missing(op: &Op) -> bool {
+    match op {
+        Op::Ne(_) | Op::NotIn(_) | Op::Exists(false) => true,
+        Op::Each(ops) => ops.iter().all(holds_when_missing),
+        _ => false,
+    }
+}
+
 impl Cond {
-    pub fn eval(&self, f: &dyn Facts) -> bool {
+    /// `any` is true for deny and approve rules, false for allow rules.
+    pub fn eval(&self, f: &dyn Facts, any: bool) -> bool {
         match self {
             Cond::True => true,
-            Cond::All(cs) => cs.iter().all(|c| c.eval(f)),
-            Cond::Any(cs) => cs.iter().any(|c| c.eval(f)),
-            Cond::Not(c) => !c.eval(f),
+            Cond::All(cs) => cs.iter().all(|c| c.eval(f, any)),
+            Cond::Any(cs) => cs.iter().any(|c| c.eval(f, any)),
+            Cond::Not(c) => !c.eval(f, !any),
             Cond::Field { path, ops } => match f.get(path) {
-                Some(v) => ops.iter().all(|o| op_matches(o, &v)),
-                None => ops.iter().all(|o| matches!(o, Op::Exists(false))),
+                Some(v) => ops.iter().all(|o| op_matches(o, &v, any)),
+                None => ops.iter().all(holds_when_missing),
             },
         }
     }
 
     /// A short note on why the condition failed, for `wyatt eval`.
-    pub fn why_not(&self, f: &dyn Facts) -> Option<String> {
+    pub fn why_not(&self, f: &dyn Facts, any: bool) -> Option<String> {
         match self {
             Cond::True => None,
-            Cond::All(cs) => cs.iter().find_map(|c| c.why_not(f)),
+            Cond::All(cs) => cs.iter().find_map(|c| c.why_not(f, any)),
             Cond::Any(cs) => {
-                if cs.iter().any(|c| c.eval(f)) {
+                if cs.iter().any(|c| c.eval(f, any)) {
                     None
                 } else {
                     Some(format!("none of {} alternatives held", cs.len()))
                 }
             }
-            Cond::Not(c) => c.eval(f).then(|| "a `not` condition held".to_string()),
+            Cond::Not(c) => c.eval(f, !any).then(|| "a `not` condition held".to_string()),
             Cond::Field { path, ops } => {
                 let v = f.get(path);
                 ops.iter().find_map(|o| {
                     let ok = match &v {
-                        Some(v) => op_matches(o, v),
-                        None => matches!(o, Op::Exists(false)),
+                        Some(v) => op_matches(o, v, any),
+                        None => holds_when_missing(o),
                     };
                     (!ok).then(|| match &v {
                         Some(v) => format!("{path} = {} fails {}", short(v), o.name()),
@@ -462,36 +477,36 @@ mod tests {
     #[test]
     fn shorthand_and_combinators() {
         let f = facts(json!({"args.mode": "read", "args.n": 3, "session.labels": ["secret"]}));
-        assert!(c(json!({"args.mode": "read"})).eval(&f));
-        assert!(c(json!({"args.mode": ["read", "list"]})).eval(&f));
-        assert!(c(json!({"any": [{"args.mode": "write"}, {"args.n": {"lt": 5}}]})).eval(&f));
-        assert!(!c(json!({"not": {"session.labels": {"contains": "secret"}}})).eval(&f));
-        assert!(c(json!({"args.n": {"ge": 3, "le": 3.0}})).eval(&f));
+        assert!(c(json!({"args.mode": "read"})).eval(&f, true));
+        assert!(c(json!({"args.mode": ["read", "list"]})).eval(&f, true));
+        assert!(c(json!({"any": [{"args.mode": "write"}, {"args.n": {"lt": 5}}]})).eval(&f, true));
+        assert!(!c(json!({"not": {"session.labels": {"contains": "secret"}}})).eval(&f, true));
+        assert!(c(json!({"args.n": {"ge": 3, "le": 3.0}})).eval(&f, true));
     }
 
     #[test]
     fn globs_respect_separators() {
         let g = c(json!({"args.path": {"glob": "/srv/*.log"}}));
-        assert!(g.eval(&facts(json!({"args.path": "/srv/a.log"}))));
-        assert!(!g.eval(&facts(json!({"args.path": "/srv/x/a.log"}))));
+        assert!(g.eval(&facts(json!({"args.path": "/srv/a.log"})), true));
+        assert!(!g.eval(&facts(json!({"args.path": "/srv/x/a.log"})), true));
         let g = c(json!({"args.path": {"glob": "/srv/**"}}));
-        assert!(g.eval(&facts(json!({"args.path": "/srv/x/y/a.log"}))));
+        assert!(g.eval(&facts(json!({"args.path": "/srv/x/y/a.log"})), true));
     }
 
     #[test]
     fn list_semantics() {
         let f = facts(json!({"args.argv": ["status", "--force"]}));
-        assert!(c(json!({"args.argv": {"regex": "^--force"}})).eval(&f));
-        assert!(!c(json!({"args.argv": {"each": {"regex": "^[a-z]+$"}}})).eval(&f));
-        assert!(c(json!({"args.argv": {"contains": "status", "max_len": 2}})).eval(&f));
+        assert!(c(json!({"args.argv": {"regex": "^--force"}})).eval(&f, true));
+        assert!(!c(json!({"args.argv": {"each": {"regex": "^[a-z]+$"}}})).eval(&f, true));
+        assert!(c(json!({"args.argv": {"contains": "status", "max_len": 2}})).eval(&f, true));
     }
 
     #[test]
     fn missing_fields() {
         let f = facts(json!({}));
-        assert!(!c(json!({"args.x": {"ne": 1}})).eval(&f));
-        assert!(c(json!({"args.x": {"exists": false}})).eval(&f));
-        assert_eq!(c(json!({"args.x": 1})).why_not(&f).unwrap(), "args.x is missing");
+        assert!(c(json!({"args.x": {"ne": 1}})).eval(&f, true));
+        assert!(c(json!({"args.x": {"exists": false}})).eval(&f, true));
+        assert_eq!(c(json!({"args.x": 1})).why_not(&f, true).unwrap(), "args.x is missing");
     }
 
     #[test]
@@ -512,13 +527,22 @@ mod tests {
     fn time_fields_take_day_names_and_reject_what_cannot_match() {
         let c = |v: Value| compile(&v, "when");
         let workdays = c(json!({"time.weekday": ["mon", "Tue", "wednesday", 3, "fri"]})).unwrap();
-        assert!(workdays.eval(&facts(json!({"time.weekday": 0}))));
-        assert!(!workdays.eval(&facts(json!({"time.weekday": 5}))));
+        assert!(workdays.eval(&facts(json!({"time.weekday": 0})), true));
+        assert!(!workdays.eval(&facts(json!({"time.weekday": 5})), true));
         let hours = c(json!({"time.hour": {"ge": 9, "lt": 17}})).unwrap();
-        assert!(hours.eval(&facts(json!({"time.hour": 9}))) && !hours.eval(&facts(json!({"time.hour": 17}))));
+        assert!(
+            hours.eval(&facts(json!({"time.hour": 9})), true) && !hours.eval(&facts(json!({"time.hour": 17})), true)
+        );
         let msg = |v: Value| c(v).unwrap_err().msg;
         assert!(msg(json!({"time.weekday": "funday"})).contains("not a weekday"));
         assert!(msg(json!({"time.hour": {"lt": 24}})).contains("0..=23"));
         assert!(msg(json!({"time.hour": "9"})).contains("whole numbers"));
+    }
+
+    #[test]
+    fn a_subtree_glob_covers_its_own_directory() {
+        let g = c(json!({"args.path": {"glob": "/srv/**"}}));
+        assert!(g.eval(&facts(json!({"args.path": "/srv"})), true));
+        assert!(!g.eval(&facts(json!({"args.path": "/srvx"})), true));
     }
 }

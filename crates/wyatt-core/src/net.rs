@@ -65,6 +65,7 @@ impl Url {
         };
         let tail = tail.split('#').next().unwrap_or("");
         let target = if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") };
+        let target = fold_dots(&target)?;
         Ok(Url { scheme, host, port, target })
     }
 
@@ -132,6 +133,33 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || a >= 224)
 }
 
+/// Folds `.` and `..` segments, also percent-encoded, so a rule sees the path
+/// a server will serve. Encoded separators are refused.
+fn fold_dots(target: &str) -> Result<String, String> {
+    let (path, query) = target.split_at(target.find('?').unwrap_or(target.len()));
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || path.contains('\\') {
+        return Err("path holds an encoded slash or a backslash".into());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut slash = false;
+    for part in path.split('/').skip(1) {
+        slash = true;
+        match part.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => {
+                parts.push(part);
+                slash = false;
+            }
+        }
+    }
+    let end = if slash && !parts.is_empty() { "/" } else { "" };
+    Ok(format!("/{}{end}{query}", parts.join("/")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +212,15 @@ mod tests {
         for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "172.32.0.1"] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
+    }
+
+    #[test]
+    fn dot_segments_cannot_steer_a_path_rule() {
+        let target = |s: &str| Url::parse(s).map(|u| u.target);
+        assert_eq!(target("https://h/a/x/../b?q=/..").unwrap(), "/a/b?q=/..");
+        assert_eq!(target("https://h/a/%2E%2e/b/./c/").unwrap(), "/b/c/");
+        assert_eq!(target("https://h/a/..").unwrap(), "/");
+        assert!(target("https://h/a%2f..%2Fb").is_err());
+        assert!(target("https://h/a%5c..").is_err());
     }
 }
