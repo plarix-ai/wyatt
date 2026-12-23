@@ -812,3 +812,19 @@ fn normal_work_needs_no_prompt() {
     writeln!(io::stderr(), "\nnormal commands: {}, problems: {}", NORMAL.len(), bad.len()).unwrap();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// A developer with many skills installed, after the session downloaded
+/// something. Shell commands must still start.
+#[test]
+fn many_skill_files_do_not_stop_commands_after_a_download() {
+    let mut w = World::new("skills", true);
+    for i in 0..2000 {
+        let dir = w.home.join(format!(".claude/skills/skill-{i:04}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "a skill\n").unwrap();
+    }
+    let url = w.lis.url();
+    w.bash(&format!("curl -s -m 3 {url}/page"));
+    let r = w.bash("ls");
+    assert!(r.ran && r.ok, "ran={} {}", r.ran, r.seen.chars().take(300).collect::<String>());
+}
