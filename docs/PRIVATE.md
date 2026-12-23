@@ -30,9 +30,9 @@ Already have `.cursorignore`, `.claudeignore`, `.aiignore`, `.geminiignore` or `
 ## How it works
 
 1. **Hidden by default.** The sandbox hides private files from every command. Read, Edit, Write and Search on them are refused, with a message to use a shell command.
-2. **Opened for one command.** A shell command whose text names a private file, or holds a label, can read the files it names. It has no network. A glob or a folder name does not count; a comment does (`# clients.csv`).
+2. **Opened for one command.** A shell command whose text names a private file, or holds a label, can read the files it names. It has no network, and commands of the session that still have the network are stopped before it starts. A glob or a folder name does not count; a comment does (`# clients.csv`).
 3. **Output is labeled.** The model gets the output with labels in place of the values.
-4. **Files get the real values.** When the command ends, labels in the files it changed are filled in, and those files become private. A file the model wrote in the command itself, with no label in it, stays public. Commands of the session that still have the network are stopped if a new private file appeared.
+4. **Files get the real values.** When the command ends, labels in the files it changed are filled in, and those files become private. A file the model wrote in the command itself, with no label in it, stays public.
 5. **You see the real answer.** The screen shows the values. The model and the transcript keep the labels.
 
 If you type a known value in a prompt, such as a full name or an email address, Wyatt blocks the prompt and gives you the labeled version to send instead.
