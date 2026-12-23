@@ -222,3 +222,41 @@ fn managed_settings_need_a_binary_the_agent_cannot_replace() {
         assert!(!o.status.success() && text(&o).contains(&sudo), "{}", text(&o));
     }
 }
+
+/// Formatting `wyatt` would not write itself, and an empty `hooks`.
+const ODD: &str = "{\t\"hooks\": {},\n\n \"env\":{\"A\":\"1\"}}";
+
+#[test]
+fn uninstall_gives_back_the_very_same_bytes() {
+    let d = Dir::new("bytes");
+    let file = d.path("home/.claude/settings.json");
+    for before in [ODD, "", " \n", "{}", SETTINGS] {
+        fs::write(&file, before).unwrap();
+        for _ in 0..2 {
+            assert!(d.run(&["init", "claude"]).status.success());
+            assert!(d.run(&["init", "claude"]).status.success());
+            let o = d.run(&["uninstall", "claude"]);
+            assert!(o.status.success(), "{}", text(&o));
+            assert_eq!(d.settings(), before);
+        }
+    }
+    // A file that was not there is not there afterwards.
+    fs::remove_file(&file).unwrap();
+    assert!(d.run(&["init", "claude"]).status.success());
+    let o = d.run(&["uninstall", "claude", "--dry-run"]);
+    assert!(o.status.success() && file.exists(), "{}", text(&o));
+    assert!(d.run(&["uninstall", "claude"]).status.success());
+    assert!(!file.exists());
+}
+
+#[test]
+fn uninstall_takes_only_its_hooks_from_an_edited_file() {
+    let d = Dir::new("edited");
+    let file = d.path("home/.claude/settings.json");
+    fs::write(&file, ODD).unwrap();
+    assert!(d.run(&["init", "claude"]).status.success());
+    fs::write(&file, d.settings().replace("\"A\": \"1\"", "\"A\": \"2\"")).unwrap();
+    assert!(d.run(&["uninstall", "claude"]).status.success());
+    let now: Value = serde_json::from_str(&d.settings()).unwrap();
+    assert_eq!(now, serde_json::json!({ "hooks": {}, "env": { "A": "2" } }));
+}

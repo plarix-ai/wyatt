@@ -109,7 +109,7 @@ pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyho
     }
     let mut after = before.clone();
     if !init::installed(&after, EVENTS, &command) {
-        init::strip(&mut after, HOOK_ARGS);
+        init::strip(&mut after, HOOK_ARGS, None);
         init::add_hooks(&mut after, EVENTS, &command, 3)?;
     }
     let changed = init::apply(&path, &old, &before, &after, managed, dry_run)?;
@@ -142,7 +142,7 @@ pub fn remove(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow
     need_root(&path, managed, dry_run, "uninstall")?;
     let (old, before) = init::read(&path)?;
     let mut after = before.clone();
-    init::strip(&mut after, HOOK_ARGS);
+    init::strip(&mut after, HOOK_ARGS, None);
     let changed = init::apply(&path, &old, &before, &after, managed, dry_run)?;
     if !managed {
         close_state(dry_run)?;
