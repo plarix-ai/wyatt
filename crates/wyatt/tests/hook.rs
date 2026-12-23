@@ -418,8 +418,6 @@ fn a_secret_in_output_is_redacted_and_closes_the_way_out() {
     assert!(!fs::read_to_string(w.path("state/audit.jsonl")).unwrap().contains(key));
 }
 
-// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
-#[cfg(target_os = "linux")]
 #[test]
 fn wyatt_secrets_runs_with_the_env_file_and_keeps_nothing() {
     let w = World::new("secrets");
@@ -615,8 +613,6 @@ fn a_spec_is_used_once_and_long_lists_stay_off_the_command_line() {
     assert_eq!(again.status.code(), Some(125), "{}", text(&again));
 }
 
-// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
-#[cfg(target_os = "linux")]
 #[test]
 fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     const ENV: &[(&str, &str, bool)] = &[
@@ -648,8 +644,6 @@ fn settings_in_an_env_file_stay_readable_and_secrets_do_not() {
     }
 }
 
-// `wyatt exec --scratch`, which wyatt-secrets needs, is Linux only.
-#[cfg(target_os = "linux")]
 #[test]
 fn wyatt_secrets_closes_the_network_even_when_nothing_was_masked() {
     let w = World::new("unmasked");
