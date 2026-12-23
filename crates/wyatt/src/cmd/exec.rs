@@ -4,15 +4,24 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::broker;
 use crate::sandbox::{self, Spec};
+use crate::{paths, secrets};
 
 /// Exit codes used by `env`, `timeout` and Docker for the same cases.
 const SETUP_FAILED: u8 = 125;
 const CANNOT_RUN: u8 = 126;
 const NOT_FOUND: u8 = 127;
+
+/// Adds every known secret to `hide`, except those below a `show` path.
+pub fn hide_secrets(hide: &mut Vec<PathBuf>, show: &[PathBuf]) -> io::Result<()> {
+    let show: Vec<PathBuf> = show.iter().map(|p| paths::canonical(p)).collect();
+    let found = secrets::find(&paths::home(), &std::env::current_dir()?)?;
+    hide.extend(found.into_iter().map(|s| s.path).filter(|p| !show.iter().any(|s| p.starts_with(s))));
+    Ok(())
+}
 
 /// Only returns if the command could not be started.
 pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsString], brokered: bool) -> u8 {

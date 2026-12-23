@@ -2,55 +2,45 @@
 
 What Wyatt does not do, or does only in part. Each item says what to do about it where something can be done.
 
-## Deployment
+## What it protects
 
-**Linux only.** Identity uses `SO_PEERCRED`, file tools use `openat2` (Linux 5.6), and the process sandbox uses Landlock (Linux 5.13 for files, 6.7 for TCP). On a kernel that lacks a feature a tool needs, that tool is refused. It is never run with less protection.
+**Linux only for now.** macOS builds are not verified and not ready to use. WSL2 is not tested.
 
-**The daemon and the agent must be different Unix users.** An agent running as the daemon's user can read the signing key, the state directory and the control socket, and Wyatt protects nothing. [packaging/wyatt.service](../packaging/wyatt.service) sets this up.
+**Secrets, not source code.** Ordinary files stay readable, and a session that has not touched a secret keeps the network. A manipulated agent can send your code out. If the code itself is secret, do not give the agent a network.
 
-**One host.** There is no clustering and no fleet view. If the daemon stops, agents cannot call tools: the client raises `ConnectError` before anything runs, and the adapters let that exception reach the framework as a tool failure.
+**Not against harm that needs no secret.** The agent can delete or rewrite files in the project. Commit and push often.
 
-**State is in memory.** Sessions, labels, `history.labels`, rate windows, pending approvals and approval tickets are lost when the daemon restarts. A call waiting for approval fails when the daemon stops. The policy and the audit log are on disk.
+**Only secrets it can recognise.** Secret files are found by name, by place and by looking for keys in the project. A password in an ordinary file, a copy of a secret or an old commit in git history can be read. Add your own paths under `hide` in [CONFIG.md](CONFIG.md).
 
-## Tools the agent runs itself
+**Secrets typed into the chat are not protected.** Neither is anything the agent already holds before Wyatt sees it.
 
-**`delegate` and `mcp` tools are advisory.** Wyatt checks the call and scans the output the client reports, but it cannot stop code that calls the tool without asking. The same holds for the Claude Code hook: Claude Code runs the tool, and the hook only tells it whether to. Put anything with real power (production credentials, deletes, payments) on a mediated driver (`fs.*`, `proc`, `http`), where the daemon holds the access and the agent has none.
+**Detection in output is by pattern.** The redactor knows common token formats, key blocks, credentials in URLs and `key=value` assignments. It misses unknown formats and secrets that are encoded, split or reworded.
 
-**Claude Code needs a version that honours `onFailure`.** The settings from `wyatt hook claude-code --print-settings` use `"onFailure": "block"`, so a hook that crashes or times out blocks the tool. Versions before 2.1.295 ignore the key and run the tool when the hook fails.
+**The output of a failed command is not cleaned.** Claude Code lets a hook replace the output of a successful call only. A secret that a failing command prints reaches the model. A high-confidence one still labels the session `secret`.
 
-**OpenAI Agents SDK guardrails cannot change arguments.** When Wyatt normalises a call's arguments (a relative path made absolute, a default filled in), the input guardrail rejects the call and sends the checked arguments back to the model to retry, because the SDK has no way to rewrite them in place.
+**Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped from shell commands. A credential in a variable with an ordinary name is passed on.
 
-**LangChain tools need an `args_schema`.** `wyatt.langchain.protect` raises `TypeError` for a tool without one, since Wyatt cannot check arguments it cannot name.
+**Not a prompt injection detector.** Wyatt assumes the agent will be manipulated and limits what it can then do.
 
-## The process sandbox
+## Agents
 
-**Landlock does not cover UDP.** A `proc` tool with `net: false` cannot open TCP connections but can still send UDP, which includes DNS queries. A tool that can run arbitrary code can therefore leak data through DNS. Run such tools in a network namespace with no route out (for example a systemd unit with `PrivateNetwork=yes`, or a container), or do not give them arbitrary code.
+**Protection depends on what the agent's hooks allow.** Wyatt sees only the tool calls the agent sends to it. Claude Code is the full integration. A program without hooks can only be given `wyatt exec`, which hides known secret places and the paths you name, and can cut the network, with no labels and no tool checks.
 
-**Older kernels scope less.** Before Landlock ABI 6 (Linux 6.12), a sandboxed process can still connect to abstract Unix sockets and signal processes outside the sandbox that run as the same user.
+**Only tool calls go through the hook.** Commands you type yourself, other hooks, MCP server processes and plugins run with your access. Wyatt decides whether the model may call an MCP tool; it does not sandbox the server behind it.
 
-**`setsid` escapes the kill.** Timeouts and `wyatt freeze` kill the tool's process group. A tool that calls `setsid` starts a new group and survives. The systemd unit's cgroup still contains it, and `TasksMax` caps how many there can be; `systemctl stop wyatt` ends them.
+## Claude Code
 
-**No process count limit and no namespaces.** The driver sets limits on address space, CPU time and open files, but not on processes; use `TasksMax` from the systemd unit. Tools share the host's PID and mount namespaces, so they can see the process list and read the system paths Landlock allows (`/usr`, `/lib`, `/bin` and a few files under `/etc`).
+**The hook can be turned off by settings.** Wyatt stops the agent from editing your agent settings. A repository you open can still carry a `.claude/settings.json` with `"disableAllHooks": true`, which overrides user settings. Install with `wyatt init claude --managed` (needs root), which a project cannot override.
 
-**No seccomp filter.** Landlock limits what files and ports a tool can reach, not which system calls it can make.
+**Needs Claude Code 2.1.295 or later.** A hook that crashes or times out blocks the tool only when `onFailure: "block"` is honoured. Older versions ignore it and run the tool.
 
-## HTTP
+## Labels
 
-**The `http` driver runs `curl`.** It needs `curl` in `/usr/bin`, `/bin`, `/usr/local/bin` or the daemon's `PATH`. Each call is one request: redirects are refused, responses are not streamed, and the body is cut at `max_output`.
+**`untrusted` comes from a fixed list.** WebFetch, WebSearch, untrusted MCP servers, a few downloading commands and files labelled `untrusted`. A download done another way, or a hostile file already in the repository, does not set it.
 
-## Sessions and labels
+**Only memory files are labelled `untrusted`.** A poisoned source file, script or `Makefile` written by a tainted session carries no label into the next one.
 
-**The client names its session.** An agent that controls its own code can open a new session to leave its labels behind. Rules that guard against exfiltration should test `history.labels`, which holds the labels of all the agent's sessions. `session.labels` is for rules where a fresh task should start clean.
-
-**Labels only grow.** There is no way to remove a label short of restarting the daemon, and no declassification step.
-
-**Labels only see what passes through Wyatt.** A secret the agent got another way (in its prompt, from a tool Wyatt does not mediate, from memory) carries no label.
-
-## DLP
-
-**Detection is by pattern.** The redactor finds known token formats, key blocks, credentials in URLs and `key=value` assignments. It misses secrets in unknown formats, encoded (base64, hex), split across calls or reworded. `card_number` matches digit runs and can redact numbers that are not cards. Add patterns for your own token formats under `redact.patterns`.
-
-**Arguments are not blocked by DLP.** Secrets in arguments are redacted in the audit log, but the call is decided by rules alone. Use labels to stop a session that has seen a secret from sending things out.
+**Labels do not expire.** Only `wyatt trust`, run by you, removes one.
 
 ## `wyatt-secrets`
 
@@ -58,34 +48,28 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Some values are never masked.** Values shorter than 6 characters, and plainly ordinary ones: `true`, `false`, `development`, `production`, `test`, `localhost`, log levels, ports and URLs without credentials. A variable whose name says it is a secret is masked even then.
 
-## `wyatt exec`
+**Files it writes are lost.** Snapshots, coverage reports and build output of that command are thrown away.
 
-**It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`), and some containers block them too. The command then does not run and Wyatt exits 125.
+## `git` and `gh`
 
-**It hides the paths it is given, not every copy.** A secret that is also in another file, a hard link elsewhere or the git history can be read there.
+**Only simple commands get your login.** A chained or unknown form runs in the normal sandbox, without credentials. `git clone` of a private repository does not work, `git pull` only fast-forwards and `git push -u` does not record the upstream. Your global git config is trusted.
 
-**`--protect` holds the file, not its parent directories.** Inside a `--write` directory, a command can rename a parent of the protected path and put a new file in its place. Protect the topmost directory (`proj/.claude`, not `proj/.claude/settings.json`).
+## The sandbox
 
-**Older kernels protect less.** Connections to Unix sockets made outside the sandbox are blocked by the kernel from Landlock ABI 9. Before that, only well-known sockets are hidden (D-Bus, Docker, Podman, containerd, snapd, X11, tmux and everything in `/run/user/<uid>`). Signals to outside processes are blocked from ABI 6 (Linux 6.12).
+**It needs unprivileged user namespaces.** Ubuntu 23.10 and later block them with AppArmor; the installer prints the command that loads Wyatt's profile. Containers that forbid user namespaces run nothing: the command exits 125.
 
-**Other processes can be listed.** The command can read the names and arguments of your other processes in `/proc`, but not their environment or files.
+**Files are hidden by path.** A copy, or the same directory mounted somewhere else, is a different path.
 
-**Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped. A credential in a variable with an ordinary name is passed on.
+**Files that appear later.** A secret file created after a command started is readable by that command. This includes a hidden file that another program replaces by renaming a new one over it, as many editors do.
 
-## Audit log
+**With the network on, older kernels protect less.** Abstract Unix sockets are reachable before Landlock ABI 6 (Linux 6.12), and path sockets outside the hidden list before ABI 9.
 
-**Removing the end of the log is not detectable from the log alone.** Each record is chained to the one before and signed, so an edit, a deletion in the middle or a reorder is caught. Cutting records off the end leaves a shorter log that still verifies. Stream records off the host (`wyatt audit tail -f --json`) so a copy exists that the host cannot change.
+**No system call filter and no resource limits.** The sandbox limits files, processes, sockets and network, not system calls, memory or process count.
 
-**Records are written but not synced to disk one by one.** A daemon crash loses nothing that was written. A power loss can lose the last records. If the log cannot be written at all, the daemon stops rather than deciding calls it cannot record.
+**Root and kernel exploits are out of scope.**
 
-**The signing key lives on the host.** Root, or anyone who reads `/var/lib/wyatt/audit.key`, can sign forged records. The signatures protect against edits by the agent, not against the machine's administrator.
+## The log
 
-## Policy language
+**Cutting records off the end is not detectable from the log alone.** Each record is chained to the one before and signed, so an edit, a deletion in the middle or a reorder is caught.
 
-**Time is UTC.** `time.hour` and `time.weekday` are in UTC. Business hours in another zone need the hours shifted, and the shift changes with daylight saving time.
-
-**No outside data.** Conditions see the call, the agent, the session and the time. They cannot query a database, a directory or another policy engine.
-
-## What Wyatt is not
-
-It does not detect prompt injection, moderate what the model says, or check that a tool's result is true. It assumes the agent will be manipulated and limits what a manipulated agent can do.
+**The signing key lives on your machine.** Root, or a program you run outside the agent, can sign forged records.

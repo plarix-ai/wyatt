@@ -127,6 +127,9 @@ const CLAUDE: &[&str] =
 /// Variables that move a credential somewhere else: name, file inside it, kind.
 const MOVED: &[(&str, &str, &str)] = &[
     ("GH_CONFIG_DIR", "hosts.yml", TOKEN),
+    ("CODEX_HOME", "auth.json", AGENT),
+    ("CODEX_HOME", "sessions", AGENT),
+    ("CODEX_HOME", "history.jsonl", AGENT),
     ("CARGO_HOME", "credentials", TOKEN),
     ("CARGO_HOME", "credentials.toml", TOKEN),
     ("DOCKER_CONFIG", "config.json", TOKEN),
