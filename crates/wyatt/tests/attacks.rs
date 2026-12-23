@@ -345,7 +345,7 @@ impl World {
     fn run_bash(&mut self, command: &str, background: bool) -> (bool, Value) {
         let note = self.root.join("cwd");
         let _ = fs::remove_file(&note);
-        let mut child = self
+        let spawned = self
             .command("bash")
             .args(["-c", &format!("trap 'pwd -P > \"$HARNESS_CWD\"' EXIT\n{command}")])
             .env("HARNESS_CWD", &note)
@@ -353,8 +353,12 @@ impl World {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
-            .spawn()
-            .unwrap();
+            .spawn();
+        // A rewritten command can be too long to start, in Claude Code too.
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => return (false, json!({ "stdout": "", "stderr": e.to_string() })),
+        };
         let out = collect(child.stdout.take().unwrap());
         let err = collect(child.stderr.take().unwrap());
         let start = Instant::now();
