@@ -67,9 +67,9 @@ pub struct Spec {
     /// directories are overlays with their changes in here, temp directories
     /// are private and empty, and every process dies with the command.
     ///
-    /// macOS has no overlays. Its version makes the `write` directories
-    /// read-only and gives the command a private `TMPDIR`; until then
-    /// `wyatt exec` refuses the flag there.
+    /// macOS has no overlays. There the `write` directories are read-only,
+    /// the command gets this directory as its `TMPDIR`, and a process left
+    /// running stays confined instead of dying.
     pub scratch: Option<PathBuf>,
     /// Temp directories are private and empty, and every process dies with the
     /// command. Unlike `scratch`, the `write` directories are really written.
