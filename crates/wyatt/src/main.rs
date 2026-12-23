@@ -221,7 +221,7 @@ enum HookCmd {
         #[arg(long)]
         state: PathBuf,
         #[arg(long)]
-        job: String,
+        job: PathBuf,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
@@ -336,8 +336,7 @@ fn main() -> ExitCode {
                 None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
                     .map_err(anyhow::Error::from)
                     .and_then(|()| {
-                        let mut spec =
-                            sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, sealed: false };
+                        let mut spec = sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, keep: false };
                         cmd::exec::honour_ignore_files(&mut spec)?;
                         Ok((spec, keep_env))
                     }),

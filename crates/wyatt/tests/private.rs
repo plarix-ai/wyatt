@@ -1,10 +1,12 @@
 //! Private files through the real hook, the real binary and the real kernel.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
@@ -44,6 +46,19 @@ impl World {
 
     fn write(&self, p: &str, text: &str) {
         fs::write(self.path(p), text).unwrap();
+    }
+
+    fn exists(&self, p: &str) -> bool {
+        fs::symlink_metadata(self.path("home/proj").join(p)).is_ok()
+    }
+
+    /// Runs a command line and returns once it has printed `ready`.
+    fn start(&self, command: &str) -> Child {
+        let mut child = self.shell(&self.rewrite(command)).process_group(0).spawn().unwrap();
+        let mut first = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut first).unwrap();
+        assert_eq!(first, "ready\n");
+        child
     }
 
     fn command(&self, program: &str) -> Command {
@@ -221,7 +236,7 @@ fn a_file_written_from_private_data_is_hidden_from_the_network() {
 
 #[test]
 fn nothing_outlives_a_private_command_and_temp_is_its_own() {
-    let w = World::new("sealed");
+    let w = World::new("temp");
     w.out("(sleep 1; cp clients.csv late.txt) >/dev/null 2>&1 & echo done # clients.csv");
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert!(!w.path("home/proj/late.txt").exists());
@@ -255,7 +270,7 @@ fn quotes_survive_a_json_file() {
 fn two_commands_at_once_never_share_a_label() {
     let w = World::new("twice");
     let run = |word: &str| {
-        let script = format!("for i in $(seq 1 200); do echo {word}$((i*7919)); sleep 0.002; done # clients.csv");
+        let script = format!("for i in $(seq 1 200); do echo {word}$((i*7919)); done # clients.csv");
         // The words are built at run time, so the model has not seen them.
         w.shell(&w.rewrite(&script)).spawn().unwrap()
     };
@@ -313,4 +328,94 @@ fn what_cannot_be_masked_blocks() {
     fs::write(w.path("home/proj/clients.csv"), [0xff, 0xfe, 0x00]).unwrap();
     let bad = w.event("PreToolUse", call);
     assert!(bad["blocked"].as_str().unwrap().contains("clients.csv"), "{bad}");
+}
+
+#[test]
+fn nothing_shows_in_the_project_while_the_command_runs() {
+    let w = World::new("unseen");
+    let watch = "for i in $(seq 150); do [ -e out.txt ] && { echo saw it; cat out.txt; break; }; sleep 0.02; done";
+    // Control: the loop does see a file that appears.
+    let control = w.command("bash").args(["-c", &format!("touch out.txt; {watch}; rm out.txt")]).output().unwrap();
+    assert!(text(&control).contains("saw it"), "{}", text(&control));
+
+    let watcher = w.shell(&w.rewrite(watch)).spawn().unwrap();
+    w.out("cp clients.csv out.txt; sleep 1");
+    let seen = String::from_utf8(watcher.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(seen, "", "stopped before the file was there");
+    assert_eq!(w.read("out.txt"), CLIENTS);
+}
+
+#[test]
+fn a_killed_command_changes_nothing() {
+    let w = World::new("killed");
+    w.write("home/proj/notes.txt", "keep\n");
+    let mut child = w.start("cp clients.csv out.txt; mkdir made; rm notes.txt; echo ready; sleep 30 # clients.csv");
+    let group = format!("-{}", child.id());
+    assert!(Command::new("kill").args(["-9", "--", &group]).status().unwrap().success());
+    child.wait().unwrap();
+    assert!(!w.exists("out.txt") && !w.exists("made"));
+    assert_eq!(w.read("notes.txt"), "keep\n");
+    // The next command clears away what was left.
+    w.out("true # clients.csv");
+    assert_eq!(fs::read_dir(w.path("state/scratch")).unwrap().count(), 0);
+}
+
+#[test]
+fn what_others_write_meanwhile_stays_theirs() {
+    let w = World::new("others");
+    let child = w.start("echo ready; sleep 1; echo mine > both.txt # clients.csv");
+    w.write("home/proj/other.txt", "theirs\n");
+    w.write("home/proj/both.txt", "theirs\n");
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert_eq!(w.read("both.txt"), "mine\n");
+    assert_eq!(w.out("cat other.txt"), "theirs\n");
+}
+
+#[test]
+fn a_link_made_meanwhile_is_not_followed() {
+    let w = World::new("link");
+    fs::create_dir_all(w.path("home/proj/sub")).unwrap();
+    fs::create_dir_all(w.path("home/outside")).unwrap();
+    let child = w.start("echo ready; sleep 1; cp clients.csv sub/f.txt");
+    fs::remove_dir(w.path("home/proj/sub")).unwrap();
+    symlink(w.path("home/outside"), w.path("home/proj/sub")).unwrap();
+    child.wait_with_output().unwrap();
+    assert!(!w.path("home/outside/f.txt").exists());
+}
+
+#[test]
+fn every_kind_of_change_arrives() {
+    let w = World::new("changes");
+    for dir in ["gone", "renewed"] {
+        fs::create_dir_all(w.path("home/proj").join(dir)).unwrap();
+        w.write(&format!("home/proj/{dir}/old"), "old\n");
+    }
+    w.write("home/proj/a.txt", "a\n");
+    w.write("home/proj/mode.sh", "echo\n");
+    w.out(
+        "rm -r gone; rm -r renewed; mkdir renewed; echo n > renewed/new; mv a.txt b.txt; mkdir -p m/deep; \
+         echo hi > m/deep/f; printf '#!/bin/sh\\necho works\\n' > run.sh; chmod 755 run.sh mode.sh; \
+         ln -s m/deep/f link; mkdir shut; echo s > shut/f; chmod 500 shut # clients.csv",
+    );
+    assert!(!w.exists("gone") && !w.exists("renewed/old") && !w.exists("a.txt"));
+    assert_eq!((w.read("renewed/new").as_str(), w.read("b.txt").as_str()), ("n\n", "a\n"));
+    assert_eq!(w.read("link"), "hi\n");
+    assert!(fs::symlink_metadata(w.path("home/proj/link")).unwrap().is_symlink());
+    let mode = |p: &str| fs::metadata(w.path("home/proj").join(p)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("run.sh"), mode("mode.sh"), mode("shut")), (0o755, 0o755, 0o500));
+    let ran = w.command("./run.sh").output().unwrap();
+    assert_eq!(text(&ran), "works\n");
+    fs::set_permissions(w.path("home/proj/shut"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn thousands_of_private_files() {
+    let w = World::new("thousands");
+    fs::create_dir_all(w.path("home/proj/many")).unwrap();
+    for i in 0..3000 {
+        w.write(&format!("home/proj/many/client-{i:04}.csv"), "name\nMarta Vexley\n");
+    }
+    w.write("config/config.yaml", "private: [clients.csv, 'many/*.csv']\n");
+    assert_eq!(w.out("cat many/client-2999.csv | wc -l; echo ok > done.txt"), "[[RESULT_1]]\n");
+    assert_eq!(w.read("done.txt"), "ok\n");
 }

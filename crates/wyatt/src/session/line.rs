@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
@@ -139,10 +140,10 @@ impl Turn {
 
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
         read_only.extend(self.protected(&writable)?);
-        let protect = existing(read_only);
-        let sealed = matches!(run, Run::Private(_));
-        let roots = sealed.then(|| writable.clone());
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, sealed };
+        let protect = existing(read_only.clone());
+        let keep = matches!(run, Run::Private(_));
+        let roots = writable.clone();
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, keep };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
@@ -156,7 +157,7 @@ impl Turn {
         if let Run::Private(named) = run {
             // The shell and the script are added outside, where the labels are
             // turned into values: the line the agent keeps holds none.
-            let job = self.private_job(command, named, private, &secrets.hide, roots.unwrap_or_default())?;
+            let job = self.private_job(command, named, private, &secrets.hide, roots, read_only)?;
             let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "private".into()];
             outer.extend(["--state".into(), self.state_dir.clone().into(), "--job".into(), job.into()]);
             outer.push("--".into());
@@ -325,16 +326,56 @@ fn pipe(from: impl Read + Send + 'static, to_stderr: bool, clean: Clean, done: m
     });
 }
 
-/// A directory for the writes of one command, removed with all of them.
-struct Scratch(PathBuf);
+/// A directory for the writes of one command, removed with all of them. Its
+/// owner holds a lock on it, so one that a killed process left is known.
+pub(super) struct Scratch {
+    pub dir: PathBuf,
+    _lock: fs::File,
+}
+
+/// The lock on a directory, if nobody else holds it.
+fn lock(dir: &Path) -> Option<fs::File> {
+    let f = fs::File::open(dir).ok()?;
+    // SAFETY: flock on a valid fd that `f` owns.
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+}
+
+fn remove_scratch(dir: &Path) -> io::Result<()> {
+    open_all(dir);
+    fs::remove_dir_all(dir)
+}
 
 impl Scratch {
-    fn new(state: &Path) -> anyhow::Result<Scratch> {
+    pub(super) fn new(state: &Path) -> anyhow::Result<Scratch> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-        let dir = state.join("scratch").join(hex::encode(bytes));
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).context("making the scratch directory")?;
-        Ok(Scratch(dir))
+        let all = state.join("scratch");
+        // Under another name until it is locked, so that nobody takes it for left over.
+        let new = all.join(format!("new-{}", hex::encode(bytes)));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&new).context("making the scratch directory")?;
+        for old in fs::read_dir(&all)?.flatten() {
+            if !old.file_name().as_bytes().starts_with(b"new-")
+                && let Some(_lock) = lock(&old.path())
+            {
+                // Another command may be removing it too.
+                let _ = remove_scratch(&old.path());
+            }
+        }
+        let held = lock(&new).context("locking the scratch directory")?;
+        let dir = all.join(hex::encode(bytes));
+        fs::rename(&new, &dir)?;
+        Ok(Scratch { dir, _lock: held })
+    }
+
+    /// `command` is a `wyatt exec` line; this makes it write here.
+    pub(super) fn take_writes(&self, command: &[OsString]) -> anyhow::Result<Vec<OsString>> {
+        let mut command = command.to_vec();
+        // After `exec`, which the hook wrote as the second word.
+        if command.get(1).is_none_or(|a| a != "exec") {
+            anyhow::bail!("not a `wyatt exec` command");
+        }
+        command.splice(2..2, ["--scratch".into(), self.dir.clone().into()]);
+        Ok(command)
     }
 }
 
@@ -350,9 +391,8 @@ fn open_all(dir: &Path) {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        open_all(&self.0);
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            eprintln!("wyatt: could not delete {}: {e}", self.0.display());
+        if let Err(e) = remove_scratch(&self.dir) {
+            eprintln!("wyatt: could not delete {}: {e}", self.dir.display());
         }
     }
 }
@@ -362,14 +402,9 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
     let plain = dlp()?;
     let values = env_values(env_files, &plain)?;
     let scratch = Scratch::new(state)?;
-    let mut command = command.to_vec();
-    // After `exec`, which the hook wrote as the second word.
-    if command.get(1).is_none_or(|a| a != "exec") {
-        anyhow::bail!("not a `wyatt exec` command");
-    }
-    command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
+    let command = scratch.take_writes(command)?;
     let redactor = plain.with_values(values);
-    run_cleaned(
+    run_to_end(
         &command,
         Arc::new(move |line| match redactor.redact_str(line, &mut Findings::new()) {
             Cow::Borrowed(_) => None,
@@ -381,6 +416,17 @@ pub fn secrets_run(state: &Path, env_files: &[PathBuf], command: &[OsString]) ->
 /// Runs `command` with `clean` between it and whoever reads its output, and
 /// returns its exit code.
 pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
+    // A process left running keeps the pipes open; do not wait for it.
+    run(command, clean, Some(Duration::from_millis(500)))
+}
+
+/// [`run_cleaned`] for a command that nothing outlives: all of its output is
+/// read, however long the cleaning takes.
+pub(super) fn run_to_end(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
+    run(command, clean, None)
+}
+
+fn run(command: &[OsString], clean: Clean, patience: Option<Duration>) -> anyhow::Result<u8> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdout(Stdio::piped())
@@ -391,9 +437,11 @@ pub fn run_cleaned(command: &[OsString], clean: Clean) -> anyhow::Result<u8> {
     pipe(child.stdout.take().context("stdout")?, false, clean.clone(), done.clone());
     pipe(child.stderr.take().context("stderr")?, true, clean, done);
     let status = child.wait()?;
-    // A process left running keeps the pipes open; do not wait for it.
     for _ in 0..2 {
-        let _ = finished.recv_timeout(Duration::from_millis(500));
+        match patience {
+            Some(p) => drop(finished.recv_timeout(p)),
+            None => drop(finished.recv()),
+        }
     }
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
 }
