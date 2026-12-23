@@ -1,10 +1,12 @@
 //! Where a person or another program meets private values: the screen, typed
 //! prompts, and `wyatt show`, `label`, `private` and `trust`.
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::ptr::null_mut;
 
 use serde_json::{Value, json};
 
@@ -155,6 +157,39 @@ fn the_screen_shows_values_and_never_blocks() {
         fs::write(file.unwrap().path(), "{").unwrap();
     }
     silent(&w.display(&label));
+}
+
+/// What `args` prints when its standard output is a terminal.
+fn on_a_terminal(w: &World, args: &[&str]) -> String {
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty fills the two descriptors, which the files then own.
+    let (mut main, side) = unsafe {
+        assert_eq!(libc::openpty(&mut main, &mut side, null_mut(), null_mut(), null_mut()), 0);
+        (File::from_raw_fd(main), File::from_raw_fd(side))
+    };
+    // The command is dropped here, so the terminal closes when the child ends.
+    let mut child = w.command(WYATT).args(args).stdout(side).spawn().unwrap();
+    let mut out = Vec::new();
+    // Linux ends a closed terminal with an error, after the data.
+    let _ = main.read_to_end(&mut out);
+    assert!(child.wait().unwrap().success());
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn escape_codes_in_a_value_do_not_reach_the_terminal() {
+    let w = World::new("escape");
+    let value = "Eve\x1b[2J\rMallory";
+    assert!(w.pipe(&["private", "add", value], "").status.success());
+    w.write("home/proj/answer.txt", "[[VALUE_1]]\ttab\r\n");
+    let safe = "Eve\u{fffd}[2J\u{fffd}Mallory";
+
+    let o = w.display("[[VALUE_1]]\n");
+    assert_eq!(json_of(&o)["hookSpecificOutput"]["displayContent"], format!("{safe}\n"));
+    let seen = on_a_terminal(&w, &["show", "answer.txt"]);
+    assert_eq!(seen.replace('\r', ""), format!("{safe}\ttab\n"));
+    // A pipe gets it exactly.
+    assert_eq!(text(&w.pipe(&["show", "answer.txt"], "")), format!("{value}\ttab\r\n"));
 }
 
 #[test]

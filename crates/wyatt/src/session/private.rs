@@ -89,7 +89,7 @@ fn form(path: &Path) -> Form {
 
 /// What the private tables hold. The `named` files are read for the same call,
 /// so they count to the limit.
-fn cells(files: &[PathBuf], named: &[PathBuf]) -> anyhow::Result<Cells> {
+pub(crate) fn cells(files: &[PathBuf], named: &[PathBuf]) -> anyhow::Result<Cells> {
     let tables: Vec<&PathBuf> = files.iter().filter(|f| TABLES.contains(&extension(f).as_str())).collect();
     let mut size = 0;
     for file in tables.iter().copied().chain(named.iter().filter(|f| !tables.contains(f))) {
