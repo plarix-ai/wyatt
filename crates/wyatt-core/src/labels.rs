@@ -111,6 +111,11 @@ impl Vault {
         self.label(kind, value)
     }
 
+    /// How many labels there are. It only grows.
+    pub fn len(&self) -> usize {
+        self.stored.labels.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.stored.labels.is_empty()
     }
@@ -159,6 +164,21 @@ pub fn in_shell(value: &str) -> Option<String> {
 pub fn in_json(value: &str) -> Option<String> {
     let quoted = Value::from(value).to_string();
     Some(quoted[1..quoted.len() - 1].into())
+}
+
+/// For [`Vault::reveal`] in a file, by its name. A script may be run later, so
+/// any name that is not data or prose takes only what [`in_shell`] allows.
+pub fn in_file(file_name: &str) -> fn(&str) -> Option<String> {
+    const PROSE: &[&str] = &["txt", "md", "log", "eml", "csv", "tsv", "rst", "tex", "srt", "vtt"];
+    let ext = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    match ext.as_str() {
+        "json" | "jsonl" => in_json,
+        e if PROSE.contains(&e) => as_is,
+        _ => in_shell,
+    }
 }
 
 /// How a private file is read, by its name. Unknown means a table, because
@@ -548,6 +568,17 @@ mod tests {
             assert!(in_shell(bad).is_none(), "{bad:?}");
         }
         assert_eq!(in_json("a\"b\n").unwrap(), "a\\\"b\\n");
+    }
+
+    #[test]
+    fn a_hostile_name_is_not_filled_into_a_script() {
+        let (m, mut v) = setup();
+        let out = m.mask(&mut v, "$(touch pwned)").into_owned();
+        for script in ["run.sh", "page.html", "Makefile", ".bashrc", "a.py"] {
+            assert_eq!(v.reveal(&out, in_file(script)), out, "{script}");
+        }
+        assert_eq!(v.reveal(&out, in_file("Letter.TXT")), "$(touch pwned)");
+        assert_eq!(v.reveal(&out, in_file("a.json")), "$(touch pwned)");
     }
 
     #[test]
