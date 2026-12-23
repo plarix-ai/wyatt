@@ -34,6 +34,10 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **The hook can be turned off by settings.** Wyatt stops the agent from editing your agent settings. A repository you open can still carry a `.claude/settings.json` with `"disableAllHooks": true`, which overrides user settings. Install with `wyatt init claude --managed` (needs root), which a project cannot override.
 
+**A project can change the shell prefix.** Wyatt sets `CLAUDE_CODE_SHELL_PREFIX` in your settings so that every shell line is checked again after all hooks. A repository's own `.claude/settings.json` can set another prefix, which replaces it. `wyatt init claude --managed` closes this. `wyatt scan` reports a missing prefix.
+
+**A second hook can replace what Wyatt cleaned.** If another hook returns `updatedToolOutput` for a Read or an MCP call, its text can replace the output Wyatt cleaned. Shell output is not affected: it is cleaned inside the sandbox.
+
 **Needs Claude Code 2.1.295 or later.** A hook that crashes or times out blocks the tool only when `onFailure: "block"` is honoured. Older versions ignore it and run the tool.
 
 ## Labels
