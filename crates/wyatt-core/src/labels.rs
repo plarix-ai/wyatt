@@ -749,6 +749,13 @@ mod tests {
     }
 
     #[test]
+    fn a_word_with_a_digit_stuck_to_it_is_labeled() {
+        // Known limit: "5th" and "10am" lose their ending, and "5" stays.
+        let (out, _) = private_text("", "cat a.txt", "On the 5th, at 10am, abc123.");
+        assert_eq!(out, "On the 5[[WORD_1]], at [[NUMBER_1]][[WORD_2]], [[WORD_3]][[NUMBER_2]].");
+    }
+
+    #[test]
     fn a_capital_hides_a_word_that_is_a_name() {
         let (out, _) =
             private_text("", "cat a.txt", "I will go. Will is here. Mark the page. On Monday, in May. grace");

@@ -308,16 +308,23 @@ fn stop_networked(state: &State, state_dir: &Path, session: &str) -> anyhow::Res
 
 /// Brings what the command wrote into the project. The private files are
 /// labelled, and whoever could read them stopped, before any of them is there.
-fn settle(state_dir: &Path, job: &Job, scratch: &Path, table: bool) -> anyhow::Result<()> {
+fn settle(state_dir: &Path, job: &Job, scratch: &Path, form: Form, masker: &Masker, seen: &Seen) -> anyhow::Result<()> {
     let state = State::open(state_dir)?;
     let changes = Changes::read(scratch, &job.roots, &job.kept)?;
     let vault = state.vault(&job.project)?;
-    // A text that was part of the command, the model wrote itself.
-    let own = |path: &Path| {
+    // Labels made while trying to mask are not kept.
+    let mut probe = vault.clone();
+    // The model wrote a text that was part of the command. It also knows one
+    // that masking its output would leave as it is: it could have read all of it.
+    let mut readable = |path: &Path| {
         let text = fs::read(path).ok().and_then(|b| String::from_utf8(b).ok());
-        text.is_some_and(|t| job.command.contains(t.strip_suffix('\n').unwrap_or(&t)) && !vault.holds_label(&t))
+        text.is_some_and(|t| {
+            let own = job.command.contains(t.strip_suffix('\n').unwrap_or(&t));
+            let shown = t.len() as u64 <= MOST_SHOWN && masker.mask_output(&mut probe, &t, form, seen) == t;
+            !vault.holds_label(&t) && (own || shown)
+        })
     };
-    let private: Vec<_> = changes.files().filter(|f| !own(f.upper)).collect();
+    let private: Vec<_> = changes.files().filter(|f| !readable(f.upper)).collect();
     if private.is_empty() {
         return Ok(changes.commit()?);
     }
@@ -325,7 +332,7 @@ fn settle(state_dir: &Path, job: &Job, scratch: &Path, table: bool) -> anyhow::R
     let label = |path: &Path, ledger: &mut Ledger| {
         let entry = ledger.entry(path.to_string_lossy().into_owned()).or_default();
         state::add(entry, PRIVATE, &reason);
-        if table {
+        if form == Form::Table {
             state::add(entry, PRIVATE_TABLE, &reason);
         }
     };
@@ -401,15 +408,17 @@ pub fn private_run(state_dir: &Path, job: &Path, command: &[OsString]) -> anyhow
     command.extend(["bash".into(), "-c".into(), script(&format!("{setup}{real}"), false).into()]);
 
     let live = Arc::new(Mutex::new(live));
+    let (masker, seen) = (Arc::new(masker), Arc::new(seen));
+    let (for_output, seen_in_output) = (masker.clone(), seen.clone());
     let code = run_cleaned(
         &command,
         Arc::new(move |line| {
             let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
-            let masked = live.with(|v| masker.mask_output(v, line, output_form, &seen));
+            let masked = live.with(|v| for_output.mask_output(v, line, output_form, &seen_in_output));
             // Always a new string: the raw bytes must never pass.
             Some(masked.unwrap_or_else(|e| format!("wyatt withheld a line: {e}\n")))
         }),
     );
-    settle(state_dir, &job, &scratch.dir, table).context("writing what the command wrote")?;
+    settle(state_dir, &job, &scratch.dir, output_form, &masker, &seen).context("writing what the command wrote")?;
     code
 }
