@@ -45,4 +45,6 @@ left the machine. Lines that are not JSON are read whole.
 The count is a floor, not a proof. A value split into pieces or written in some other code is not
 found, and a surname counts apart from the full name that holds it.
 
-Test the scorer itself with `python3 bench/private/test_bench.py`.
+Test the scorer itself with `python3 bench/private/test_bench.py`. Its `Masking` test needs a built `wyatt`
+(`WYATT=path`, default `target/debug/wyatt`): it masks every private file of seeds 1 to 5 with `wyatt label` and
+fails if a private value is left. `cargo test -p wyatt --test bench` runs it.
