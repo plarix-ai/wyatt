@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 /// Folders that are never worth searching for memory files or glob matches.
 pub const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv"];
-const WALK_LIMIT: usize = 100_000;
+const WALK_LIMIT: usize = 500_000;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]

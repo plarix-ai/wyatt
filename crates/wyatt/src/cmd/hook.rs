@@ -1,6 +1,7 @@
 //! `wyatt hook claude-code`: one short process per hook event. It looks up what
 //! the guard needs, records the decision and answers in Claude Code's JSON.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -10,13 +11,13 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use wyatt_core::dlp::{Dlp, Findings};
+use wyatt_core::dlp::{Dlp, Findings, is_high_confidence};
 use wyatt_core::{Policy, Verdict};
 
 use crate::audit::Audit;
@@ -24,7 +25,7 @@ use crate::cmd::init::HOOK_ARGS;
 use crate::config::{self, Config, SKIP_DIRS};
 use crate::guard::{self, Facts, Run};
 use crate::state::{self, Ledger, SECRET, Session, Stamp, State, UNTRUSTED};
-use crate::{broker, clock, paths, secrets};
+use crate::{broker, clock, paths, sandbox, secrets, spec};
 
 const BLOCK: u8 = 2;
 
@@ -387,36 +388,31 @@ impl Hook {
         claude.join("projects").join(slug).join("memory")
     }
 
-    /// Every memory file that loads for this project.
-    fn memory_files(&self) -> anyhow::Result<Vec<PathBuf>> {
-        let mut out = Vec::new();
-        let mut roots = vec![self.project.clone()];
-        for dir in paths::claude_dirs() {
-            roots.extend(CLAUDE_MEMORY_DIRS.iter().map(|d| dir.join(d)));
-            roots.push(self.auto_memory(&dir));
-            out.push(dir.join("CLAUDE.md"));
-        }
+    /// The memory a shell command could write: the files, and the agent
+    /// directories that hold some. Everything outside the project is read-only
+    /// for commands anyway.
+    fn project_memory(&self) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let (mut files, mut dirs) = (Vec::new(), Vec::new());
         for dir in self.project.ancestors().skip(1) {
-            out.extend(MEMORY_NAMES.iter().map(|n| dir.join(n)));
+            files.extend(MEMORY_NAMES.iter().map(|n| dir.join(n)).filter(|f| f.is_file()));
         }
-        for root in roots {
-            let whole = root != self.project;
-            config::walk(&paths::canonical(&root), &mut |path, is_dir| {
-                if !is_dir && (whole || self.is_memory(path)) {
-                    out.push(path.to_path_buf());
-                }
-                true
-            })?;
-        }
-        out.retain(|p| p.is_file());
-        Ok(out.iter().map(|p| paths::canonical(p)).collect())
+        config::walk(&self.project, &mut |path, is_dir| {
+            if is_dir && path.file_name().is_some_and(|n| n == ".claude") {
+                dirs.push(path.to_path_buf());
+            } else if !is_dir && self.is_memory(path) {
+                files.push(path.to_path_buf());
+            }
+            true
+        })?;
+        Ok((files.iter().map(|p| paths::canonical(p)).collect(), dirs))
     }
 
     fn memory_stamps(&self) -> anyhow::Result<BTreeMap<String, Stamp>> {
         let mut out = BTreeMap::new();
         let nanos = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
-        for path in self.memory_files()? {
-            let m = fs::metadata(&path)?;
+        for path in self.project_memory()?.0 {
+            // A command may remove a file between the walk and here.
+            let Ok(m) = fs::metadata(&path) else { continue };
             let stamp = Stamp(nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()), m.len());
             out.insert(path.to_string_lossy().into_owned(), stamp);
         }
@@ -525,9 +521,10 @@ impl Hook {
             }
         }
         out.extend([".claude", ".mcp.json", ".git/hooks", ".git/config"].map(|p| self.project.join(p)));
-        if self.session.has(UNTRUSTED) {
-            out.extend(self.memory_files()?);
-        }
+        // Always: the command that brings hostile text in could write it there
+        // at once. The agent changes memory with Write and Edit, which label it.
+        let (files, dirs) = self.project_memory()?;
+        out.extend(files.into_iter().chain(dirs));
         // The rest cannot be written anyway, and every path lengthens the line.
         out.retain(|p| writable.iter().any(|w| p.starts_with(w)));
         Ok(outermost(out))
@@ -564,19 +561,12 @@ impl Hook {
             hide.retain(|p| !env_files.contains(p));
         }
 
+        let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
+        let protect = existing(self.protected(&writable)?);
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net };
+        let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
-        args.push(self.state_dir.clone().into());
-        for (flag, list) in [("--hide", &hide), ("--protect", &self.protected(&writable)?), ("--write", &writable)] {
-            for p in list.iter().filter(|p| p.exists()) {
-                args.extend([flag.into(), p.into()]);
-            }
-        }
-        if !net {
-            args.push("--no-net".into());
-        }
-        for name in keep_env {
-            args.extend(["--keep-env".into(), name.into()]);
-        }
+        args.extend([self.state_dir.clone().into(), "--spec".into(), id.into()]);
         if let Some(b) = brokered {
             args.extend(brokered_tail(b, command));
             return Ok(shell_line(&args));
@@ -701,18 +691,10 @@ fn dlp() -> anyhow::Result<Dlp> {
     Dlp::new(None, &[]).map_err(|e| anyhow!("redactor: {e}"))
 }
 
-/// Detectors whose match is a credential for certain, not a guess by name.
-fn is_high_confidence(detector: &str) -> bool {
-    !matches!(detector, "secret_assignment" | "card_number" | "jwt" | "connection_string")
-}
-
 /// How a brokered command enters `wyatt exec`. No secret goes into it.
 fn brokered_tail(brokered: broker::Brokered, _command: &str) -> Vec<OsString> {
     std::iter::once("--".to_string()).chain(brokered.argv).map(OsString::from).collect()
 }
-
-/// Above this the command line gets too long, and the directory stays hidden.
-const OPENED_LIMIT: usize = 60_000;
 
 /// Makes `keep` readable inside a hidden directory: hides what lies next to the
 /// way down to it instead of the whole.
@@ -737,11 +719,7 @@ fn open_up(hide: Vec<PathBuf>, keep: &Path) -> io::Result<Vec<PathBuf>> {
             }
             dir.push(step);
         }
-        if beside.iter().map(|p| p.as_os_str().len()).sum::<usize>() < OPENED_LIMIT {
-            out.extend(beside);
-        } else {
-            out.push(hidden);
-        }
+        out.extend(beside);
     }
     Ok(out)
 }
@@ -776,42 +754,53 @@ fn carry_directory(line: &str, dir: &Path) -> String {
     )
 }
 
-/// The values an env file assigns, long enough to be worth looking for.
-fn env_values(files: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+/// Whether a value is plainly a setting: a word, a number, a host name or an
+/// address without credentials. Anything else may be a secret.
+fn is_setting(value: &str) -> bool {
+    let only = |extra: &str| value.chars().all(|c| c.is_ascii_lowercase() || extra.contains(c));
+    let word = value.chars().all(|c| c.is_ascii_alphabetic() || "-_.".contains(c));
+    let mixed_case = value.chars().any(|c| c.is_ascii_uppercase()) && value.chars().any(|c| c.is_ascii_lowercase());
+    let address = value
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.contains(['@', '?']) && rest.split('/').skip(1).all(|part| part.len() < 16));
+    address
+        || value.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || (word && !(mixed_case && value.len() >= 16))
+        || (value.len() < 16 && only("0123456789-_.:/"))
+}
+
+/// The values of the env files that must not show in output. Ordinary settings
+/// such as `development` stay readable.
+fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     for file in files {
         let text = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
         for line in String::from_utf8_lossy(&text).lines() {
             let line = line.trim();
-            let Some((_, value)) = line.split_once('=').filter(|_| !line.starts_with('#')) else { continue };
+            let Some((key, value)) = line.split_once('=').filter(|_| !line.starts_with('#')) else { continue };
+            let key = key.strip_prefix("export ").unwrap_or(key).trim();
             let value = value.trim().trim_matches(['"', '\'']);
-            if value.len() >= 6 {
+            let mut known = Findings::new();
+            dlp.redact_str(value, &mut known);
+            if value.len() >= 6 && (sandbox::is_secret_env(key) || !known.is_empty() || !is_setting(value)) {
                 out.push(value.to_string());
             }
         }
     }
-    // Longest first, so a value inside another does not leave the rest behind.
-    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
     Ok(out)
 }
 
-fn scrub(line: &[u8], values: &[String]) -> Vec<u8> {
-    let mut text = String::from_utf8_lossy(line).into_owned();
-    if !values.iter().any(|v| text.contains(v.as_str())) {
-        return line.to_vec();
-    }
-    for v in values {
-        text = text.replace(v.as_str(), "[REDACTED:env_value]");
-    }
-    text.into_bytes()
-}
-
-fn pipe(from: impl Read + Send + 'static, to_stderr: bool, values: Vec<String>, done: mpsc::Sender<()>) {
+fn pipe(from: impl Read + Send + 'static, to_stderr: bool, dlp: Arc<Dlp>, done: mpsc::Sender<()>) {
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
         let mut line = Vec::new();
         while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let clean = scrub(&line, &values);
+            let text = String::from_utf8_lossy(&line);
+            // Bytes that are not text pass as they are unless a secret is in them.
+            let clean = match dlp.redact_str(&text, &mut Findings::new()) {
+                Cow::Borrowed(_) => Cow::Borrowed(line.as_slice()),
+                Cow::Owned(redacted) => Cow::Owned(redacted.into_bytes()),
+            };
             let written = if to_stderr {
                 io::stderr().write_all(&clean)
             } else {
@@ -847,7 +836,8 @@ fn written_with_values(root: &Path, values: &[String], start: SystemTime) -> io:
 
 /// `wyatt hook secrets`: the outside half of a `wyatt-secrets` command.
 pub fn secrets_run(state: &Path, project: &Path, env_files: &[PathBuf], command: &[OsString]) -> anyhow::Result<u8> {
-    let values = env_values(env_files)?;
+    let plain = dlp()?;
+    let values = env_values(env_files, &plain)?;
     let state = State::open(state)?;
     let start = SystemTime::now();
     let mut child = Command::new(&command[0])
@@ -856,9 +846,10 @@ pub fn secrets_run(state: &Path, project: &Path, env_files: &[PathBuf], command:
         .stderr(Stdio::piped())
         .spawn()
         .context("starting the sandbox")?;
+    let redactor = Arc::new(plain.with_values(values.clone()));
     let (done, finished) = mpsc::channel();
-    pipe(child.stdout.take().context("stdout")?, false, values.clone(), done.clone());
-    pipe(child.stderr.take().context("stderr")?, true, values.clone(), done);
+    pipe(child.stdout.take().context("stdout")?, false, redactor.clone(), done.clone());
+    pipe(child.stderr.take().context("stderr")?, true, redactor, done);
     let status = child.wait()?;
     // A process left running keeps the pipes open; do not wait for it.
     for _ in 0..2 {
