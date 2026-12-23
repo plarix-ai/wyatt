@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use crate::broker;
+use crate::config::{IGNORE_FILES, IgnoreFile};
 use crate::sandbox::{self, Spec};
 use crate::{paths, secrets};
 
@@ -20,6 +21,15 @@ pub fn hide_secrets(hide: &mut Vec<PathBuf>, show: &[PathBuf]) -> io::Result<()>
     let show: Vec<PathBuf> = show.iter().map(|p| paths::canonical(p)).collect();
     let found = secrets::find(&paths::home(), &std::env::current_dir()?)?;
     hide.extend(found.into_iter().map(|s| s.path).filter(|p| !show.iter().any(|s| p.starts_with(s))));
+    Ok(())
+}
+
+/// What `.agentignore` of the current directory names is hidden, and neither
+/// ignore file can be changed.
+pub fn honour_ignore_files(spec: &mut Spec) -> anyhow::Result<()> {
+    let here = std::env::current_dir()?.canonicalize()?;
+    IgnoreFile::load(&here, IGNORE_FILES[0])?.expand(&mut spec.hide)?;
+    spec.protect.extend(IGNORE_FILES.map(|f| here.join(f)).into_iter().filter(|f| f.exists()));
     Ok(())
 }
 

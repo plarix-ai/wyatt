@@ -337,10 +337,15 @@ fn main() -> ExitCode {
         } => {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
-                Some(id) => spec::take(&state, &id),
-                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) }).map(|()| {
-                    (sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, sealed: false }, keep_env)
-                }),
+                Some(id) => spec::take(&state, &id).map_err(anyhow::Error::from),
+                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| {
+                        let mut spec =
+                            sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, sealed: false };
+                        cmd::exec::honour_ignore_files(&mut spec)?;
+                        Ok((spec, keep_env))
+                    }),
             };
             Ok(ExitCode::from(match loaded {
                 Ok((mut spec, keep_env)) => {
@@ -348,7 +353,7 @@ fn main() -> ExitCode {
                     cmd::exec::run(spec, &state, &keep_env, &command, brokered)
                 }
                 Err(e) => {
-                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e}");
+                    eprintln!("wyatt: the sandbox spec could not be read, so the command did not run: {e:#}");
                     125
                 }
             }))
