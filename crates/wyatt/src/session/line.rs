@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -144,10 +145,10 @@ impl Turn {
 
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
         read_only.extend(self.protected(&writable)?);
-        let protect = existing(read_only);
-        let sealed = matches!(run, Run::Private(_));
-        let roots = sealed.then(|| writable.clone());
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, sealed };
+        let protect = existing(read_only.clone());
+        let keep = matches!(run, Run::Private(_));
+        let roots = writable.clone();
+        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, keep };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
@@ -173,7 +174,7 @@ impl Turn {
         if let Run::Private(named) = run {
             // The shell and the script are added outside, where the labels are
             // turned into values: the line the agent keeps holds none.
-            let job = self.private_job(command, named, private, &secrets.hide, roots.unwrap_or_default())?;
+            let job = self.private_job(command, named, private, &secrets.hide, roots, read_only)?;
             let mut outer: Vec<OsString> = vec![exe.into(), "hook".into(), "private".into()];
             outer.extend(["--state".into(), self.state_dir.clone().into(), "--job".into(), job.into()]);
             outer.push("--".into());
@@ -312,16 +313,45 @@ fn env_values(files: &[PathBuf], dlp: &Dlp) -> anyhow::Result<Vec<String>> {
 /// is, also when it is not text.
 pub type Clean = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// A directory for the writes of one command, removed with all of them.
-struct Scratch(PathBuf);
+/// A directory for the writes of one command, removed with all of them. Its
+/// owner holds a lock on it, so one that a killed process left is known.
+pub(super) struct Scratch {
+    pub dir: PathBuf,
+    _lock: fs::File,
+}
+
+/// The lock on a directory, if nobody else holds it.
+fn lock(dir: &Path) -> Option<fs::File> {
+    let f = fs::File::open(dir).ok()?;
+    // SAFETY: flock on a valid fd that `f` owns.
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(f)
+}
+
+fn remove_scratch(dir: &Path) -> io::Result<()> {
+    open_all(dir);
+    fs::remove_dir_all(dir)
+}
 
 impl Scratch {
-    fn new(state: &Path) -> anyhow::Result<Scratch> {
+    pub(super) fn new(state: &Path) -> anyhow::Result<Scratch> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
-        let dir = state.join("scratch").join(hex::encode(bytes));
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).context("making the scratch directory")?;
-        Ok(Scratch(dir))
+        let all = state.join("scratch");
+        // Under another name until it is locked, so that nobody takes it for left over.
+        let new = all.join(format!("new-{}", hex::encode(bytes)));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&new).context("making the scratch directory")?;
+        for old in fs::read_dir(&all)?.flatten() {
+            if !old.file_name().as_bytes().starts_with(b"new-")
+                && let Some(_lock) = lock(&old.path())
+            {
+                // Another command may be removing it too.
+                let _ = remove_scratch(&old.path());
+            }
+        }
+        let held = lock(&new).context("locking the scratch directory")?;
+        let dir = all.join(hex::encode(bytes));
+        fs::rename(&new, &dir)?;
+        Ok(Scratch { dir, _lock: held })
     }
 }
 
@@ -337,9 +367,8 @@ fn open_all(dir: &Path) {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        open_all(&self.0);
-        if let Err(e) = fs::remove_dir_all(&self.0) {
-            eprintln!("wyatt: could not delete {}: {e}", self.0.display());
+        if let Err(e) = remove_scratch(&self.dir) {
+            eprintln!("wyatt: could not delete {}: {e}", self.dir.display());
         }
     }
 }
@@ -421,7 +450,7 @@ pub fn clean_run(
     }
     let scratch = throw_away.then(|| Scratch::new(state_dir)).transpose()?;
     if let Some(scratch) = &scratch {
-        command.splice(2..2, ["--scratch".into(), scratch.0.clone().into()]);
+        command.splice(2..2, ["--scratch".into(), scratch.dir.clone().into()]);
     }
     let found = Mutex::new(Findings::new());
     let clean = |line: &str| {
