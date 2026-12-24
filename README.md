@@ -103,7 +103,7 @@ It protects secrets, not source code, and it knows secrets by name, place and pa
 
 ## Compared with other tools
 
-Checked on each project's own pages on 2026-12-24. These tools change fast; tell us if a line is wrong. Putting the real key in outside the sandbox is not a difference: Claude Code, sandbox-runtime and nono do that too, for the keys and sites you list in their settings. Wyatt finds both in your `.env`. Working with many agents is not a difference either.
+Checked on each project's own pages on 2026-12-24. These tools change fast; tell us if a line is wrong. Putting the real key in outside the sandbox is not a difference: Claude Code, sandbox-runtime and nono do that too, for the keys and sites you list in their settings. Wyatt works both out from your `.env`. Working with many agents is not a difference either.
 
 | Tool | Better than Wyatt at | What Wyatt does differently |
 |---|---|---|
