@@ -48,6 +48,19 @@ Two optional files in the project root use gitignore syntax, including `!`, `**`
 
 A `!` line only undoes lines of the same file: it never opens a built-in secret or anything `config.yaml` names. The agent cannot change or delete either file. A link or an unreadable file under one of these names blocks every call. `node_modules`, `target`, `.venv` and `.git` are searched only if a line names them. Ignore files of other tools such as `.cursorignore` are not enforced; `wyatt scan` names them.
 
+## Keys
+
+`$XDG_CONFIG_HOME/wyatt/keys.yaml` holds your rules for the keys of each project. `wyatt keys allow`, `show`, `hide` and `forget` write it ([KEYS.md](KEYS.md)):
+
+```yaml
+/home/me/code/shop:
+  ACME_TOKEN: [api.acme.com]   # the real key goes only there
+  SMTP_PASSWORD: show          # the agent may see it
+  INTERNAL_ID: hide            # hidden, goes nowhere
+```
+
+A rule also counts in folders below. The nearest one wins.
+
 ## Extra rules
 
 `$XDG_CONFIG_HOME/wyatt/policy.yaml` is optional. It uses the [policy language](POLICY.md). A matching `deny` or `approve` is added to the built-in decision. An `allow` never loosens it.
@@ -56,5 +69,5 @@ A `!` line only undoes lines of the same file: it never opens a built-in secret 
 
 | Variable | Default | Holds |
 |---|---|---|
-| `WYATT_CONFIG` | `$XDG_CONFIG_HOME/wyatt`, else `~/.config/wyatt` | `config.yaml`, `policy.yaml` |
+| `WYATT_CONFIG` | `$XDG_CONFIG_HOME/wyatt`, else `~/.config/wyatt` | `config.yaml`, `policy.yaml`, `keys.yaml` |
 | `WYATT_STATE` | `$XDG_STATE_HOME/wyatt`, else `~/.local/state/wyatt` | the signed log and its keys, session labels, file labels |
