@@ -346,7 +346,8 @@ fn the_proxy_serves_only_its_command() {
 #[test]
 fn programs_need_no_settings() {
     let w = World::new("languages");
-    let has = |p: &str| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success());
+    let version = |p: &str| if p == "go" { "version" } else { "--version" };
+    let has = |p: &str| Command::new(p).arg(version(p)).output().is_ok_and(|o| o.status.success());
     let mut done = Vec::new();
     for (program, script) in [
         (
@@ -364,6 +365,16 @@ fn programs_need_no_settings() {
         (
             "php",
             "php -r '$c=curl_init(\"https://api.stripe.com/php\"); curl_setopt($c,CURLOPT_HTTPHEADER,[\"Authorization: Bearer \".getenv(\"STRIPE_SECRET_KEY\")]); curl_exec($c);'",
+        ),
+        (
+            "go",
+            "printf '%s' 'package main
+            import (\"net/http\"; \"os\")
+            func main() {
+                r, _ := http.NewRequest(\"GET\", \"https://api.stripe.com/go\", nil)
+                r.Header.Set(\"Authorization\", \"Bearer \" + os.Getenv(\"STRIPE_SECRET_KEY\"))
+                if _, e := http.DefaultClient.Do(r); e != nil { panic(e) }
+            }' > m.go; go run m.go",
         ),
         (
             "ruby",
