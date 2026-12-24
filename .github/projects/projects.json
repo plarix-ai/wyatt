@@ -248,7 +248,7 @@
   "env": {
    "example.env": ".env"
   },
-  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r requirements.txt pytest pytest-xdist\n",
+  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r requirements.txt pytest pytest-xdist httpx2\n",
   "test": ".venv/bin/python -m etc.unittest.run",
   "commit": "433c70da4c85abc975212bac54986c4836f09ed8"
  },
@@ -309,7 +309,7 @@
    ".env.example": ".env"
   },
   "setup": "go build ./...\n",
-  "test": "go test ./...",
+  "test": "go test -count=1 ./...",
   "commit": "1b4459e6a1469d80832361ed600c4563a10326be"
  },
  {
@@ -319,7 +319,7 @@
    ".env.example": ".env"
   },
   "setup": "go vet ./internal/types/... >/dev/null 2>&1 || true\ngo build ./internal/...\n",
-  "test": "go test ./internal/types/... ./internal/utils/... ./internal/config/...",
+  "test": "go test -count=1 ./internal/types/... ./internal/utils/... ./internal/config/...",
   "commit": "3d8a814284a4622f48c9353df37044d3c8265142"
  },
  {
@@ -329,7 +329,7 @@
    "example.env": ".env"
   },
   "setup": "docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=root postgres:15\nsleep 6\ndocker exec -i pg psql -U postgres < hack/init_postgres.sql 2>/dev/null || true\ngo build ./...\n",
-  "test": "go test ./internal/conf/... ./internal/crypto/... ./internal/utilities/...",
+  "test": "go test -count=1 ./internal/conf/... ./internal/crypto/... ./internal/utilities/...",
   "commit": "513f51435e080d9c41b2844ff1ed007a2b198192"
  },
  {
@@ -344,7 +344,7 @@
    "POSTGRES_USERNAME": "postgres",
    "POSTGRES_PASSWORD": "root"
   },
-  "setup": "docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=root pgvector/pgvector:pg16\ndocker run -d -p 6379:6379 redis:7\nsleep 6\nsudo apt-get install -y libvips-dev libpq-dev >/dev/null\nbundle install --quiet\nRAILS_ENV=test bundle exec rake db:create db:schema:load\n",
+  "setup": "docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=root pgvector/pgvector:pg16\ndocker run -d -p 6379:6379 redis:7\nsleep 6\nsudo apt-get update >/dev/null\nsudo apt-get install -y libvips-dev libpq-dev >/dev/null\nbundle install --quiet\nRAILS_ENV=test bundle exec rake db:create db:schema:load\n",
   "test": "RAILS_ENV=test bundle exec rspec spec/models",
   "commit": "6241add48e2caad8f203ebca0c1d5277b6f44435"
  }

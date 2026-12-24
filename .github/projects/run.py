@@ -20,7 +20,7 @@ from pathlib import Path
 
 LETTERS = string.ascii_letters + string.digits
 SECRET = re.compile(r"(^|_)(KEY|SECRET|TOKEN|PASSWORD|PASS|SALT|CREDENTIALS|PAT)(_BASE|_KEY|_ID)?$")
-NOT_SECRET = re.compile(r"PUBLIC|PUBLISHABLE|CLIENT_ID|APP_ID|KEY_ID$|^(DB|REDIS|MAIL|POSTGRES|MYSQL|PG)_?")
+NOT_SECRET = re.compile(r"PUBLIC|SITE_KEY|PUBLISHABLE|CLIENT_ID|APP_ID|KEY_ID$|^(DB|REDIS|MAIL|POSTGRES|MYSQL|PG)_?")
 ISSUED = {
     "STRIPE": "sk_" + "test_", "OPENAI": "sk-" + "proj-", "ANTHROPIC": "sk-" + "ant-api03-",
     "GITHUB": "gh" + "p_", "RESEND": "re" + "_", "GROQ": "gs" + "k_", "SENDGRID": "S" + "G.",
@@ -106,9 +106,10 @@ def counts(out):
 def started(command, url):
     """Starts the app, asks it once and stops it, all in one command."""
     return (
-        f"({command}) > /tmp/app.log 2>&1 & app=$!; for i in $(seq 90); do "
+        f"curl -s -o /dev/null '{url}' && echo 'answer of an older app'; "
+        f"setsid bash -c '{command}' > /tmp/app.log 2>&1 & app=$!; for i in $(seq 90); do "
         f"c=$(curl -s -o /dev/null -w '%{{http_code}}' '{url}'); [ \"$c\" != 000 ] && break; sleep 1; done; "
-        f"echo \"answer $c\"; [ \"$c\" = 000 ] && tail -30 /tmp/app.log; pkill -P $app; kill $app 2>/dev/null; true"
+        f"echo \"answer $c\"; [ \"$c\" = 000 ] && tail -30 /tmp/app.log; kill -- -$app; sleep 2; true"
     )
 
 
@@ -154,7 +155,7 @@ def main():
         seen.append(after[1])
         same = before[0] == after[0] and counts(before[1]) == counts(after[1])
         if what == "starts":
-            same = "answer 000" not in after[1] and before[1].split("\n")[0] == after[1].split("\n")[0]
+            same = "answer 000" not in after[1] and "older app" not in before[1] + after[1] and before[1].split("\n")[0] == after[1].split("\n")[0]
         works = before[0] == 0 and "answer 000" not in before[1]
         good = good and same and works
         show = {"without": before, "with": after}
