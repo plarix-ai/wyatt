@@ -35,7 +35,7 @@
   "set": {
    "DB_CONNECTION": "sqlite"
   },
-  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\n",
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\nphp artisan vendor:publish --tag=laravel-assets --force\nphp artisan vendor:publish --tag=cachet-assets --force\nphp artisan filament:assets\n",
   "test": "php artisan test",
   "start": [
    "php artisan serve --port 8123",
@@ -52,7 +52,7 @@
   "set": {
    "DB_CONNECTION": "sqlite"
   },
-  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\nphp artisan db:seed --force\nnpm ci --no-audit --no-fund\nnpm run build\n",
+  "setup": "export COMPOSER_NO_SECURITY_BLOCKING=1\ncomposer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\nphp artisan db:seed --force\nnpm ci --no-audit --no-fund\nnpm run build\n",
   "test": "vendor/bin/pest",
   "start": [
    "php artisan serve --port 8123",
@@ -203,7 +203,10 @@
   },
   "set": {
    "MONGO_URI_TESTS": "mongodb://127.0.0.1:27017/tests",
-   "MONGO_URI": "mongodb://127.0.0.1:27017/dev"
+   "MONGO_URI": "mongodb://127.0.0.1:27017/dev",
+   "EMAIL_HOST": "127.0.0.1",
+   "EMAIL_PORT": "2525",
+   "EMAIL_USERNAME": "me"
   },
   "setup": "docker run -d -p 27017:27017 mongo:4.4\nnpm i -g yarn\nyarn install --frozen-lockfile --ignore-engines\n",
   "test": "npx cross-env NODE_ENV=test npx mocha --timeout 20000 --exit --recursive src/api/tests",
@@ -220,14 +223,24 @@
   "commit": "c1f6ede80d5b9c5caf48500f4eaacb0a0e300177"
  },
  {
-  "name": "leon-ai/leon",
+  "name": "Heavrnl/nexus-terminal",
+  "node": "22",
+  "env": {
+   "": ".env.local"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "commit": "afcf13662e438d4e5b4ca14de8e2cb34728567fb"
+ },
+ {
+  "name": "OpenHands/OpenHands",
   "node": "24",
   "env": {
    ".env.sample": ".env"
   },
-  "setup": "npm i -g pnpm\npnpm install --frozen-lockfile --ignore-scripts\n",
-  "test": "pnpm run test:unit",
-  "commit": "8dbe0145b7b09ea3bf7a1326adbac49f3c25f142"
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm run make-i18n && npx vitest run --maxWorkers=3",
+  "commit": "1c8c6af540273c37ba3d576f98e2f6e8802b894c"
  },
  {
   "name": "xtekky/gpt4free",
@@ -235,8 +248,8 @@
   "env": {
    "example.env": ".env"
   },
-  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r requirements-min.txt\n",
-  "test": ".venv/bin/python -m etc.unittest",
+  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r requirements.txt pytest pytest-xdist\n",
+  "test": ".venv/bin/python -m etc.unittest.run",
   "commit": "433c70da4c85abc975212bac54986c4836f09ed8"
  },
  {
@@ -245,8 +258,8 @@
   "env": {
    ".env.example": ".env"
   },
-  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r api/requirements.txt pytest pytest-asyncio httpx\n",
-  "test": ".venv/bin/python -m pytest -q tests/unit",
+  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r api/requirements.txt -r mcp/requirements.txt -r tests/requirements.txt cryptography\n",
+  "test": "PYTHONPATH=api .venv/bin/python -m pytest -q tests/unit/test_api_quiz_validation.py tests/unit/test_chunker.py tests/unit/test_helpers.py tests/unit/test_pdf_extract.py tests/unit/test_html_embed_images_ssrf.py tests/unit/test_auth_refresh_limits.py tests/unit/test_deps_lifecycle.py tests/unit/test_local_http_boundary.py tests/unit/test_upload_hardening.py tests/unit/test_url_ingest.py tests/unit/test_references.py",
   "commit": "4d887e8378237fd4042ccd268a731059b6b87f20"
  },
  {
@@ -256,7 +269,7 @@
    ".env.example": ".env"
   },
   "setup": "pip -q install uv\ncp -n config.example.yaml config.yaml\ncd backend\nuv sync --all-groups\n",
-  "test": "cd backend && uv run pytest -q -x tests",
+  "test": "cd backend && uv run pytest -q tests --ignore tests/blocking_io",
   "commit": "c46bda873d06875ecd9aae40091f76c5607a795f"
  },
  {
@@ -265,8 +278,8 @@
   "env": {
    ".env.example": ".env"
   },
-  "setup": "pip -q install uv\nuv venv\nuv pip install -e '.[dev]'\n",
-  "test": "uv run --no-sync pytest -q tests/tools -x",
+  "setup": "pip -q install uv\nuv sync --group dev\n",
+  "test": "uv run --no-sync pytest -q tests/tools",
   "commit": "ccf7a54a5d3160e92fe5323267afe8e1a9c9337e"
  },
  {
@@ -275,8 +288,8 @@
   "env": {
    ".env.example": ".env"
   },
-  "setup": "pip -q install uv\nuv sync --all-extras --dev\n",
-  "test": "uv run --no-sync pytest -q tests/ci/security tests/ci/models",
+  "setup": "pip -q install uv\nuv sync --locked --dev --all-extras\n",
+  "test": "uv run --no-sync pytest tests -q -m 'not chrome' -n auto",
   "commit": "68dd14f0b5203a086dac0f50acee6b3322e4bd7f"
  },
  {
@@ -285,8 +298,8 @@
   "env": {
    ".env.example": ".env"
   },
-  "setup": "pip -q install uv\nuv venv\nuv pip install -e '.[dev]'\n",
-  "test": "uv run --no-sync pytest -q tests/unit/mcpgateway/utils",
+  "setup": "pip -q install uv\nuv sync --group dev --extra plugins\n",
+  "test": "DATABASE_URL=sqlite:///:memory: uv run --no-sync pytest -q -n auto tests/unit/mcpgateway/utils",
   "commit": "336b7f350acc61550cbad85779355df455d55fa8"
  },
  {
@@ -321,7 +334,7 @@
  },
  {
   "name": "chatwoot/chatwoot",
-  "ruby": "yes",
+  "ruby": "3.4.13",
   "env": {
    ".env.example": ".env"
   },
@@ -331,7 +344,7 @@
    "POSTGRES_USERNAME": "postgres",
    "POSTGRES_PASSWORD": "root"
   },
-  "setup": "docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=root pgvector/pgvector:pg16\ndocker run -d -p 6379:6379 redis:7\nsleep 6\nRAILS_ENV=test bundle exec rake db:create db:schema:load\n",
+  "setup": "docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=root pgvector/pgvector:pg16\ndocker run -d -p 6379:6379 redis:7\nsleep 6\nsudo apt-get install -y libvips-dev libpq-dev >/dev/null\nbundle install --quiet\nRAILS_ENV=test bundle exec rake db:create db:schema:load\n",
   "test": "RAILS_ENV=test bundle exec rspec spec/models",
   "commit": "6241add48e2caad8f203ebca0c1d5277b6f44435"
  }

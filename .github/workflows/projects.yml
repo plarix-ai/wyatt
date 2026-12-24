@@ -145,7 +145,7 @@ jobs:
           additional-packages: curl git python3 ruby nodejs openssh-client file
       - name: The same tests as on Linux
         run: |
-          uname -r; cat /sys/kernel/security/lsm; echo
+          uname -r; cat /sys/kernel/security/lsm || true
           useradd -m me
           tar -xzf out/tests.tgz -C /
           chown -R me /home/runner
