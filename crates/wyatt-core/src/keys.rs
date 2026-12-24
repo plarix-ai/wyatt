@@ -13,7 +13,7 @@ use crate::standin::{is_token, prefix};
 
 /// What a person decided about one variable of a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "Written", into = "Written")]
 pub enum Rule {
     /// The agent sees the real value.
     Show,
@@ -21,6 +21,37 @@ pub enum Rule {
     Hide,
     /// Hidden, and sent to these hosts only.
     Sites(Vec<String>),
+}
+
+/// A rule in a file: `show`, `hide` or a list of sites.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Written {
+    Word(String),
+    Sites(Vec<String>),
+}
+
+impl TryFrom<Written> for Rule {
+    type Error = String;
+
+    fn try_from(w: Written) -> Result<Rule, String> {
+        match w {
+            Written::Word(w) if w == "show" => Ok(Rule::Show),
+            Written::Word(w) if w == "hide" => Ok(Rule::Hide),
+            Written::Word(w) => Err(format!("`{w}` is not `show`, `hide` or a list of sites")),
+            Written::Sites(hosts) => Ok(Rule::Sites(hosts)),
+        }
+    }
+}
+
+impl From<Rule> for Written {
+    fn from(r: Rule) -> Written {
+        match r {
+            Rule::Show => Written::Word("show".into()),
+            Rule::Hide => Written::Word("hide".into()),
+            Rule::Sites(hosts) => Written::Sites(hosts),
+        }
+    }
 }
 
 pub type Rules = BTreeMap<String, Rule>;
