@@ -666,7 +666,9 @@ fn wyatt_secrets_closes_the_network_even_when_nothing_was_masked() {
 fn a_new_secret_label_stops_this_sessions_networked_commands() {
     let w = World::new("stop");
     let (port, got) = listener();
-    let later = |word: &str| format!("(sleep 1; echo {word} > /dev/tcp/127.0.0.1/{port}) >/dev/null 2>&1 &");
+    let later = |word: &str| {
+        format!("(until [ -e go ]; do sleep 0.1; done; echo {word} > /dev/tcp/127.0.0.1/{port}) >/dev/null 2>&1 &")
+    };
     w.bash("s", &later("MINE"));
     w.bash("other", &later("OTHERS"));
     // Hooked already, but the shell has not started it yet.
@@ -675,8 +677,16 @@ fn a_new_secret_label_stops_this_sessions_networked_commands() {
     let note = out["additionalContext"].as_str().unwrap_or_default();
     assert!(note.contains("stopped") && note.contains("MINE") && !note.contains("OTHERS"), "{out}");
     assert_eq!(w.shell(&pending).status.code(), Some(125));
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let got = String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    w.write("home/proj/go", "");
+    let got = || String::from_utf8_lossy(&got.lock().unwrap()).into_owned();
+    for _ in 0..300 {
+        if got().contains("OTHERS") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let got = got();
     assert!(got.contains("OTHERS") && !got.contains("MINE") && !got.contains("PENDING"), "{got}");
 }
 
