@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    date_time_ymd,
+    PKCS_ECDSA_P256_SHA256, date_time_ymd,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -30,6 +30,11 @@ const BUNDLES: &[&str] = &[
 
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("certificates: {e}"))
+}
+
+/// Postgres programs hash a certificate the way it was signed: this is SHA-256.
+fn new_key() -> io::Result<KeyPair> {
+    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(other)
 }
 
 /// The same for every use of the same key: a certificate names its issuer.
@@ -53,7 +58,7 @@ fn load(dir: &Path) -> io::Result<(KeyPair, String)> {
     {
         return Ok((KeyPair::from_pem(&text[..at]).map_err(other)?, text[at..].to_string()));
     }
-    let key = KeyPair::generate().map_err(other)?;
+    let key = new_key()?;
     let cert = authority()?.self_signed(&key).map_err(other)?.pem();
     // An old one goes first.
     match fs::remove_file(&file) {
@@ -100,7 +105,7 @@ pub struct Signer {
 impl Signer {
     pub fn open(dir: &Path) -> io::Result<Signer> {
         let (key, _) = load(dir)?;
-        Ok(Signer { issuer: Issuer::new(authority()?, key), key: KeyPair::generate().map_err(other)? })
+        Ok(Signer { issuer: Issuer::new(authority()?, key), key: new_key()? })
     }
 
     pub fn certificate(&self, host: &str) -> io::Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {

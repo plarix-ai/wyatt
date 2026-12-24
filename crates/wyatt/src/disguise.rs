@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wyatt_core::dlp::{Dlp, Findings};
 use wyatt_core::envfile::{Entry, EnvFile, parse};
-use wyatt_core::keys::{Key, Rule, Rules, Use, sort};
+use wyatt_core::keys::{Key, Rule, Rules, Server, Speaks, Use, sort};
 use wyatt_core::standin::stand_in;
 use wyatt_core::swap::Swap;
 
@@ -36,6 +36,15 @@ pub struct Secret {
     /// Whether it may go there. If not, a request that carries its stand-in is
     /// stopped. Without sites, that is at any site.
     pub open: bool,
+}
+
+/// A password of a server that does not speak HTTP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Login {
+    pub name: String,
+    pub server: Server,
+    pub stand_in: String,
+    pub real: String,
 }
 
 /// What a program wanted and did not get.
@@ -160,10 +169,12 @@ pub struct Maker {
     pub rules: Rules,
 }
 
+#[derive(Default)]
 /// What a file looks like in the sandbox, and what its stand-ins stand for.
 pub struct Shown {
     pub text: String,
     pub secrets: Vec<Secret>,
+    pub logins: Vec<Login>,
     /// Every stand-in, also those nothing is swapped for.
     pub made: Vec<String>,
 }
@@ -216,6 +227,10 @@ impl Maker {
             out.made.push(made.clone());
             let ruled = matches!(self.rules.get(&key.name), Some(Rule::Sites(_)));
             let (hosts, body) = match &key.used {
+                Use::Login(server) if !key.comment && (ruled || !production) => {
+                    self.log_in(key, server, real, made, out);
+                    continue;
+                }
                 Use::Sites { hosts, body, .. } => (hosts.clone(), *body),
                 Use::Unknown => (Vec::new(), false),
                 _ => continue,
@@ -225,6 +240,22 @@ impl Maker {
             }
             let open = !hosts.is_empty() && (ruled || !production);
             out.secrets.push(Secret { name: key.name.clone(), stand_in: made, real: real.into(), hosts, body, open });
+        }
+    }
+
+    /// The proxy logs in for the program where it knows how.
+    fn log_in(&self, key: &Key, server: &Server, real: &str, made: String, out: &mut Out) {
+        // Neon's driver also sends the whole address in a header over HTTPS.
+        if let Some((_, rest)) = server.host.split_once('.').filter(|_| server.host.ends_with(".neon.tech")) {
+            let hosts = vec![server.host.clone(), format!("api.{rest}")];
+            let (name, stand_in, real) = (key.name.clone(), made.clone(), real.to_string());
+            out.secrets.push(Secret { name, stand_in, real, hosts, body: false, open: true });
+        }
+        // An address is not looked up, so nothing can send the program here.
+        let by_name = server.host.parse::<std::net::IpAddr>().is_err();
+        if server.speaks != Speaks::Other && by_name {
+            let real = percent_decoded(real);
+            out.logins.push(Login { name: key.name.clone(), server: server.clone(), stand_in: made, real });
         }
     }
 
@@ -263,7 +294,7 @@ impl Maker {
             .collect();
         let again = Swap::new(pairs.iter().map(|(real, made)| (*real, made.as_str())), false);
         let shown = String::from_utf8(again.all(out.shown.as_bytes())).unwrap_or(out.shown);
-        Shown { text: shown, secrets: out.secrets, made: out.made }
+        Shown { text: shown, secrets: out.secrets, logins: out.logins, made: out.made }
     }
 }
 
@@ -272,7 +303,20 @@ struct Out {
     shown: String,
     at: usize,
     secrets: Vec<Secret>,
+    logins: Vec<Login>,
     made: Vec<String>,
+}
+
+/// A password as the server knows it: in an address, some letters are escaped.
+fn percent_decoded(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, more @ ..] = rest {
+        let code = more.get(..2).filter(|_| *first == b'%').and_then(|c| hex::decode(c).ok());
+        out.push(code.as_ref().map_or(*first, |c| c[0]));
+        rest = if code.is_some() { &more[2..] } else { more };
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.into())
 }
 
 /// Everything one sandboxed command needs.
@@ -281,6 +325,7 @@ pub struct Disguise {
     /// A real file and what lies over it.
     pub cover: Vec<(PathBuf, PathBuf)>,
     pub secrets: Vec<Secret>,
+    pub logins: Vec<Login>,
     /// Exported variables with the value the command gets.
     pub env: Vec<(String, String)>,
 }
@@ -306,26 +351,16 @@ fn merge(all: Vec<Secret>) -> Vec<Secret> {
 pub fn make(state: &Path, config_dir: &Path, project: &Path, files: &[PathBuf]) -> anyhow::Result<Disguise> {
     let maker = Maker::open(state, config_dir, project)?;
     let mut out = Disguise::default();
-    let dir = keys_dir(state).join("shown");
-    if !files.is_empty() {
-        private_dir(&dir)?;
-        remove_old(&dir)?;
-    }
     let mut all = Vec::new();
     for path in files {
         let shown = match maker.sort(path)? {
             Some(sorted) => maker.show(&sorted),
-            None => Shown { text: String::new(), secrets: Vec::new(), made: Vec::new() },
+            None => Shown::default(),
         };
-        let file = dir.join(hex::encode(Sha256::digest(&shown.text)));
-        // Read again: the name says what is in it only if nobody cut it short.
-        if fs::read(&file).ok().as_deref() == Some(shown.text.as_bytes()) {
-            fs::File::open(&file)?.set_modified(SystemTime::now())?;
-        } else {
-            files::write_new(&file, shown.text.as_bytes())?;
-        }
+        let file = keep_shown(state, &shown.text)?;
         out.cover.push((path.clone(), file));
         all.extend(shown.secrets);
+        out.logins.extend(shown.logins);
     }
     for (name, value) in std::env::vars_os() {
         let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else { continue };
@@ -338,6 +373,21 @@ pub fn make(state: &Path, config_dir: &Path, project: &Path, files: &[PathBuf]) 
     }
     out.secrets = merge(all);
     Ok(out)
+}
+
+/// A file with this text for a sandbox to show, named after what is in it.
+pub fn keep_shown(state: &Path, text: &str) -> io::Result<PathBuf> {
+    let dir = keys_dir(state).join("shown");
+    private_dir(&dir)?;
+    remove_old(&dir)?;
+    let file = dir.join(hex::encode(Sha256::digest(text)));
+    // Read again: the name says what is in it only if nobody cut it short.
+    if fs::read(&file).ok().as_deref() == Some(text.as_bytes()) {
+        fs::File::open(&file)?.set_modified(SystemTime::now())?;
+    } else {
+        files::write_new(&file, text.as_bytes())?;
+    }
+    Ok(file)
 }
 
 fn remove_old(dir: &Path) -> io::Result<()> {

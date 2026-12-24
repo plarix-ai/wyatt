@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{fs, thread};
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,9 @@ use wyatt_core::sites;
 use wyatt_core::swap::{self, Swap};
 
 use crate::ca::{self, Signer};
-use crate::disguise::{Secret, Wanted};
+use crate::disguise::{Login, Secret, Wanted};
 use crate::files;
+use crate::logins::{self, Around, Lenient};
 
 const HEAD_LIMIT: usize = 256 << 10;
 /// A form or a JSON body larger than this is sent as it is.
@@ -44,6 +46,7 @@ pub struct Job {
     pub notes: PathBuf,
     pub project: PathBuf,
     pub secrets: Vec<Secret>,
+    pub logins: Vec<Login>,
     /// The proxy the user has set, if any.
     pub next: Option<String>,
 }
@@ -51,6 +54,8 @@ pub struct Job {
 /// The proxy runs until this is dropped.
 pub struct Running {
     pub address: String,
+    /// The addresses at which it waits in the place of other servers.
+    pub servers: Vec<(String, Ipv4Addr)>,
     pub life: ChildStdin,
 }
 
@@ -63,29 +68,35 @@ pub fn start(job: &Job) -> io::Result<Running> {
     let mut line = serde_json::to_vec(job)?;
     line.push(b'\n');
     life.write_all(&line)?;
-    let mut address = String::new();
-    BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?).read_line(&mut address)?;
-    let address = address.trim().to_string();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?).read_line(&mut line)?;
     // Without the network there is nothing to swap for.
-    if address == NO_NETWORK {
+    if line.trim() == NO_NETWORK {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if address.is_empty() {
-        return Err(other("the key proxy did not start"));
-    }
-    Ok(Running { address, life })
+    let (address, servers) = serde_json::from_str(&line).map_err(|_| other("the key proxy did not start"))?;
+    Ok(Running { address, servers, life })
 }
+
+/// What the system trusts, as a finished setup and as a check of its own.
+#[derive(Clone)]
+struct Trusted {
+    config: Arc<ClientConfig>,
+    check: Arc<WebPkiServerVerifier>,
+}
+
+type Site = (Arc<ServerConfig>, Vec<u8>);
 
 struct Proxy {
     job: Job,
     /// What a client must send as its login.
     login: Vec<u8>,
     signer: Signer,
-    sites: Mutex<HashMap<String, Arc<ServerConfig>>>,
-    trusted: OnceLock<Result<Arc<ClientConfig>, String>>,
+    sites: Mutex<HashMap<String, Site>>,
+    trusted: OnceLock<Result<Trusted, String>>,
 }
 
-fn other(e: impl std::fmt::Display) -> io::Error {
+pub fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
@@ -118,7 +129,9 @@ pub fn run() -> anyhow::Result<()> {
         }
         l => l?,
     };
-    println!("wyatt:{token}@{}", listener.local_addr()?);
+    let servers = logins::listen(&job.logins)?;
+    let names: Vec<(&str, Ipv4Addr)> = servers.iter().map(|s| (s.host.as_str(), s.ip)).collect();
+    println!("{}", serde_json::to_string(&(format!("wyatt:{token}@{}", listener.local_addr()?), names))?);
     // SAFETY: standard output is ours; whoever started us waits for its end.
     unsafe { libc::close(1) };
     thread::spawn(move || {
@@ -127,6 +140,18 @@ pub fn run() -> anyhow::Result<()> {
     });
     let login = format!("wyatt:{token}").into_bytes();
     let proxy = Arc::new(Proxy { job, login, signer, sites: Mutex::default(), trusted: OnceLock::new() });
+    for (listener, on_port) in servers.into_iter().flat_map(|s| s.ports) {
+        let proxy = proxy.clone();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (proxy, on_port) = (proxy.clone(), on_port.clone());
+                let _ = client.set_nodelay(true);
+                // Nobody reads our errors: the client sees a closed connection.
+                let serve = move || drop(logins::serve(&*proxy, reader(client), &on_port));
+                let _ = thread::Builder::new().stack_size(512 << 10).spawn(serve);
+            }
+        });
+    }
     for client in listener.incoming().flatten() {
         let proxy = proxy.clone();
         let _ = thread::Builder::new().stack_size(512 << 10).spawn(move || proxy.client(client));
@@ -350,9 +375,9 @@ fn pass_body(
     to.flush()
 }
 
-trait Wire: Read + Write {
+pub trait Wire: Read + Write {
     fn fd(&self) -> RawFd;
-    fn wait_at_most(&self, time: Option<Duration>) -> io::Result<()>;
+    fn never_wait(&self) -> io::Result<()>;
     /// Says goodbye, so that the other side knows nothing was cut off.
     fn close(&mut self);
 }
@@ -361,99 +386,167 @@ impl Wire for TcpStream {
     fn fd(&self) -> RawFd {
         self.as_raw_fd()
     }
-    fn wait_at_most(&self, time: Option<Duration>) -> io::Result<()> {
-        self.set_read_timeout(time)
+    fn never_wait(&self) -> io::Result<()> {
+        self.set_nonblocking(true)
     }
     fn close(&mut self) {
         let _ = self.shutdown(Shutdown::Write);
     }
 }
 
-impl Wire for StreamOwned<ClientConnection, TcpStream> {
-    fn fd(&self) -> RawFd {
-        self.sock.as_raw_fd()
-    }
-    fn wait_at_most(&self, time: Option<Duration>) -> io::Result<()> {
-        self.sock.set_read_timeout(time)
-    }
-    fn close(&mut self) {
-        self.conn.send_close_notify();
-        let _ = self.flush();
+macro_rules! wire_of_tls {
+    ($connection:ty) => {
+        impl Wire for StreamOwned<$connection, Early> {
+            fn fd(&self) -> RawFd {
+                self.sock.fd()
+            }
+            fn never_wait(&self) -> io::Result<()> {
+                self.sock.never_wait()
+            }
+            fn close(&mut self) {
+                self.conn.send_close_notify();
+                let _ = self.flush();
+                self.sock.close();
+            }
+        }
+    };
+}
+wire_of_tls!(ClientConnection);
+wire_of_tls!(ServerConnection);
+
+/// A connection whose first bytes were already read.
+pub struct Early {
+    first: io::Cursor<Vec<u8>>,
+    rest: Box<dyn Wire>,
+}
+
+impl From<Reader> for Early {
+    fn from(from: Reader) -> Early {
+        Early { first: io::Cursor::new(from.buffer().to_vec()), rest: from.into_inner() }
     }
 }
 
-impl Wire for StreamOwned<ServerConnection, TcpStream> {
-    fn fd(&self) -> RawFd {
-        self.sock.as_raw_fd()
-    }
-    fn wait_at_most(&self, time: Option<Duration>) -> io::Result<()> {
-        self.sock.set_read_timeout(time)
-    }
-    fn close(&mut self) {
-        self.conn.send_close_notify();
-        let _ = self.flush();
+impl Read for Early {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        match self.first.read(to)? {
+            0 => self.rest.read(to),
+            n => Ok(n),
+        }
     }
 }
 
-type Reader = BufReader<Box<dyn Wire>>;
+impl Write for Early {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.rest.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.rest.flush()
+    }
+}
 
-/// Passes everything between two connections until one of them ends.
-fn join(a: &mut Reader, b: &mut Reader) -> io::Result<()> {
+impl Wire for Early {
+    fn fd(&self) -> RawFd {
+        self.rest.fd()
+    }
+    fn never_wait(&self) -> io::Result<()> {
+        self.rest.never_wait()
+    }
+    fn close(&mut self) {
+        self.rest.close();
+    }
+}
+
+pub type Reader = BufReader<Box<dyn Wire>>;
+
+fn reader(wire: impl Wire + 'static) -> Reader {
+    BufReader::with_capacity(32 << 10, Box::new(wire))
+}
+
+/// Passes everything between two connections until both have ended. `swap`
+/// changes what the first one says.
+///
+/// Nothing here waits for one side alone: each may be stuck until the other is
+/// read.
+pub fn join(a: &mut Reader, b: &mut Reader, mut swap: Option<swap::Stream>) -> io::Result<()> {
+    const FULL: usize = 256 << 10;
     let ends = [a, b];
-    for end in &ends {
-        // A read may wait inside TLS for a record that is not complete.
-        end.get_ref().wait_at_most(Some(Duration::from_millis(20)))?;
-    }
-    // What arrived with the last head comes first.
+    // What has to go to each end, and whether an end has said its last.
+    let mut to: [Vec<u8>; 2] = Default::default();
+    let (mut ended, mut closed, mut unsent) = ([false; 2], [false; 2], [false; 2]);
+    let mut change = |from: usize, data: &[u8], to: &mut Vec<u8>| match swap.as_mut().filter(|_| from == 0) {
+        Some(s) => to.extend(s.push(data)),
+        None => to.extend_from_slice(data),
+    };
     for from in 0..2 {
+        ends[from].get_ref().never_wait()?;
+        // What arrived with the last head comes first.
         let early = ends[from].buffer().to_vec();
         ends[from].consume(early.len());
-        ends[1 - from].get_mut().write_all(&early)?;
-        ends[1 - from].get_mut().flush()?;
+        change(from, &early, &mut to[1 - from]);
     }
+    let later = |e: &io::Error| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
     let mut data = vec![0; 32 << 10];
-    let mut more = [false; 2];
+    let mut more = [true; 2];
     loop {
-        let mut fds = [0, 1].map(|i| libc::pollfd { fd: ends[i].get_ref().fd(), events: libc::POLLIN, revents: 0 });
-        let time = if more.contains(&true) { 0 } else { -1 };
+        for i in 0..2 {
+            let end = ends[i].get_mut();
+            let mut done = 0;
+            while done < to[i].len() {
+                match end.write(&to[i][done..]) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => done += n,
+                    Err(e) if later(&e) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            to[i].drain(..done);
+            if done > 0 || unsent[i] {
+                unsent[i] = match end.flush() {
+                    Ok(()) => false,
+                    Err(e) if later(&e) => true,
+                    Err(e) => return Err(e),
+                };
+            }
+            if ended[1 - i] && !closed[i] && to[i].is_empty() && !unsent[i] {
+                end.close();
+                closed[i] = true;
+            }
+        }
+        if ended == [true; 2] {
+            return Ok(());
+        }
+        let room = [0, 1].map(|i| !ended[i] && to[1 - i].len() < FULL);
+        let mut fds = [0, 1].map(|i| {
+            let input = if room[i] { libc::POLLIN } else { 0 };
+            let output = if to[i].is_empty() && !unsent[i] { 0 } else { libc::POLLOUT };
+            // A negative descriptor is left out: a closed one would report that for ever.
+            let fd = if input | output == 0 { -1 } else { ends[i].get_ref().fd() };
+            libc::pollfd { fd, events: input | output, revents: 0 }
+        });
+        let time = if (0..2).any(|i| more[i] && room[i]) { 0 } else { -1 };
         // SAFETY: two valid entries.
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, time) } < 0 {
             continue;
         }
         for from in 0..2 {
-            if fds[from].revents == 0 && !more[from] {
+            if !room[from] || (fds[from].revents & !libc::POLLOUT == 0 && !more[from]) {
                 continue;
             }
             more[from] = false;
             match ends[from].get_mut().read(&mut data) {
-                Ok(0) => return Ok(()),
+                Ok(0) => ended[from] = true,
                 Ok(n) => {
-                    ends[1 - from].get_mut().write_all(&data[..n])?;
-                    ends[1 - from].get_mut().flush()?;
+                    change(from, &data[..n], &mut to[1 - from]);
                     // TLS may hold the rest already, where poll cannot see it.
-                    more[from] = n == data.len();
+                    more[from] = true;
                 }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e) if later(&e) => {}
+                // Many servers hang up without a goodbye.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => ended[from] = true,
                 Err(e) => return Err(e),
             }
         }
     }
-}
-
-/// Passes bytes of a connection nobody here reads.
-fn tunnel(mut client: BufReader<TcpStream>, mut server: TcpStream) -> io::Result<()> {
-    server.write_all(client.buffer())?;
-    let client = client.get_mut().try_clone()?;
-    let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
-    let up = thread::Builder::new().stack_size(128 << 10).spawn(move || {
-        let _ = io::copy(&mut from, &mut to);
-        let _ = to.shutdown(Shutdown::Write);
-    })?;
-    let (mut from, mut to) = (server, client);
-    let _ = io::copy(&mut from, &mut to);
-    let _ = to.shutdown(Shutdown::Write);
-    let _ = up.join();
-    Ok(())
 }
 
 fn answer(to: &mut impl Write, status: &str, more: &str, text: &str) -> io::Result<()> {
@@ -487,7 +580,7 @@ struct Route<'a> {
 impl Proxy {
     fn client(&self, client: TcpStream) {
         let _ = client.set_nodelay(true);
-        let mut client = BufReader::new(client);
+        let mut client = reader(client);
         let Ok(Some(head)) = Head::read(&mut client) else { return };
         let login = head.all("proxy-authorization").next().and_then(|v| v.split_at_checked(6));
         let login = login.and_then(|(_, code)| swap::decode(code.trim_ascii()));
@@ -499,10 +592,7 @@ impl Proxy {
         }
         let done = match head.request() {
             Some((method, place, _)) if method == "CONNECT" => self.connect(client, &place),
-            Some(_) => {
-                let mut client: Reader = BufReader::with_capacity(32 << 10, Box::new(Early::new(client)));
-                self.serve(&mut client, None, Some(head))
-            }
+            Some(_) => self.serve(&mut client, None, Some(head)),
             None => Ok(()),
         };
         // Nobody reads our errors: the client sees a closed connection.
@@ -524,8 +614,9 @@ impl Proxy {
     /// code hosts, and those whose client did not accept our certificate.
     fn left_alone(&self, host: &str) -> bool {
         const KNOWN: &[&str] = &[
+            // Its API is opened: a token can belong there.
             "github.com",
-            "*.github.com",
+            "codeload.github.com",
             "*.githubusercontent.com",
             "*.npmjs.org",
             "*.yarnpkg.com",
@@ -550,7 +641,7 @@ impl Proxy {
         self.job.notes.join(format!("refused-{}", hex::encode(&Sha256::digest(host)[..16])))
     }
 
-    fn connect(&self, mut client: BufReader<TcpStream>, place: &str) -> io::Result<()> {
+    fn connect(&self, mut client: Reader, place: &str) -> io::Result<()> {
         const OPEN: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
         let Some((host, port)) = split_host(place, 443) else {
             return answer(client.get_mut(), "400 Bad Request", "", "wyatt: not a host\n");
@@ -559,55 +650,58 @@ impl Proxy {
             return match self.dial(&host, port, true) {
                 Ok(server) => {
                     client.get_mut().write_all(OPEN)?;
-                    tunnel(client, server)
+                    join(&mut client, &mut reader(server), None)
                 }
                 Err(e) => answer(client.get_mut(), "502 Bad Gateway", "", &format!("wyatt: {host}: {e}\n")),
             };
         }
         client.get_mut().write_all(OPEN)?;
-        // The client speaks only after the line above, so nothing is lost here.
-        let mut tcp = client.into_inner();
-        let mut tls = ServerConnection::new(self.site(&host)?).map_err(other)?;
-        if let Err(e) = tls.complete_io(&mut tcp) {
-            if self.belongs(&host).next().is_none() {
-                fs::create_dir_all(&self.job.notes)?;
-                fs::write(self.refused(&host), &host)?;
+        let (mut client, _) = match self.accept_tls(client, &host) {
+            Ok(c) => c,
+            Err(e) => {
+                if self.belongs(&host).next().is_none() {
+                    fs::create_dir_all(&self.job.notes)?;
+                    fs::write(self.refused(&host), &host)?;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let mut client: Reader = BufReader::with_capacity(32 << 10, Box::new(StreamOwned::new(tls, tcp)));
+        };
         let done = self.serve(&mut client, Some((host, port)), None);
         client.get_mut().close();
         done
     }
 
-    fn site(&self, host: &str) -> io::Result<Arc<ServerConfig>> {
+    /// The setup for a client that wants this host, and the hash of the
+    /// certificate it gets.
+    fn site(&self, host: &str) -> io::Result<Site> {
         let mut sites = self.sites.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(c) = sites.get(host) {
             return Ok(c.clone());
         }
         let (cert, key) = self.signer.certificate(host)?;
+        let hash = Sha256::digest(&cert).to_vec();
         let mut c = ServerConfig::builder_with_provider(cipher())
             .with_safe_default_protocol_versions()
             .map_err(other)?
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .map_err(other)?;
-        c.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let c = Arc::new(c);
+        c.alpn_protocols = vec![b"http/1.1".to_vec(), b"postgresql".to_vec()];
+        let c = (Arc::new(c), hash);
         sites.insert(host.to_string(), c.clone());
         Ok(c)
     }
 
     /// Checks servers the way the system does.
-    fn trusted(&self) -> io::Result<Arc<ClientConfig>> {
+    fn trusted(&self) -> io::Result<Trusted> {
         let make = || {
             let mut roots = RootCertStore::empty();
             roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            let check = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), cipher());
+            let check = check.build().map_err(|e| e.to_string())?;
             let c = ClientConfig::builder_with_provider(cipher()).with_safe_default_protocol_versions();
-            let mut c = c.map_err(|e| e.to_string())?.with_root_certificates(roots).with_no_client_auth();
-            c.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Ok(Arc::new(c))
+            let c = c.map_err(|e| e.to_string())?.with_webpki_verifier(check.clone()).with_no_client_auth();
+            Ok(Trusted { config: Arc::new(c), check })
         };
         self.trusted.get_or_init(make).clone().map_err(other)
     }
@@ -647,12 +741,9 @@ impl Proxy {
     fn open(&self, route: &Route) -> io::Result<Reader> {
         let tcp = self.dial(route.host, route.port, route.tls)?;
         if !route.tls {
-            return Ok(BufReader::with_capacity(32 << 10, Box::new(tcp)));
+            return Ok(reader(tcp));
         }
-        let name = ServerName::try_from(route.host.to_string()).map_err(other)?;
-        let mut stream = StreamOwned::new(ClientConnection::new(self.trusted()?, name).map_err(other)?, tcp);
-        stream.conn.complete_io(&mut stream.sock)?;
-        Ok(BufReader::with_capacity(32 << 10, Box::new(stream)))
+        Ok(self.start_tls(reader(tcp), route.host, true)?.0)
     }
 
     fn route<'a>(&self, host: &'a str, port: u16, tls: bool) -> Route<'a> {
@@ -807,7 +898,7 @@ impl Proxy {
             let status = head.status();
             if status == 101 {
                 head.write(client.get_mut())?;
-                join(client, server)?;
+                join(client, server, None)?;
                 return Ok(false);
             }
             if (100..200).contains(&status) {
@@ -839,45 +930,33 @@ impl Proxy {
     }
 }
 
-/// A plain connection whose first bytes were already read.
-struct Early {
-    first: io::Cursor<Vec<u8>>,
-    tcp: TcpStream,
-}
-
-impl Early {
-    fn new(from: BufReader<TcpStream>) -> Early {
-        Early { first: io::Cursor::new(from.buffer().to_vec()), tcp: from.into_inner() }
+impl Around for Proxy {
+    fn accept_tls(&self, client: Reader, host: &str) -> io::Result<(Reader, Vec<u8>)> {
+        let (config, hash) = self.site(host)?;
+        let mut stream = StreamOwned::new(ServerConnection::new(config).map_err(other)?, Early::from(client));
+        stream.conn.complete_io(&mut stream.sock)?;
+        Ok((reader(stream), hash))
     }
-}
 
-impl Read for Early {
-    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        match self.first.read(to)? {
-            0 => self.tcp.read(to),
-            n => Ok(n),
+    fn dial(&self, host: &str, port: u16) -> io::Result<Reader> {
+        Ok(reader(self.dial(host, port, false)?))
+    }
+
+    fn start_tls(&self, server: Reader, host: &str, strict: bool) -> io::Result<(Reader, bool)> {
+        let trusted = self.trusted()?;
+        let mut config = trusted.config;
+        let mut lenient = None;
+        if !strict {
+            let algorithms = cipher().signature_verification_algorithms;
+            let check = Arc::new(Lenient { real: trusted.check, algorithms, good: Mutex::new(false) });
+            let c = ClientConfig::builder_with_provider(cipher()).with_safe_default_protocol_versions();
+            let c = c.map_err(other)?.dangerous().with_custom_certificate_verifier(check.clone());
+            (config, lenient) = (Arc::new(c.with_no_client_auth()), Some(check));
         }
-    }
-}
-
-impl Write for Early {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.tcp.write(data)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
-    }
-}
-
-impl Wire for Early {
-    fn fd(&self) -> RawFd {
-        self.tcp.as_raw_fd()
-    }
-    fn wait_at_most(&self, time: Option<Duration>) -> io::Result<()> {
-        self.tcp.set_read_timeout(time)
-    }
-    fn close(&mut self) {
-        self.tcp.close();
+        let name = ServerName::try_from(host.to_string()).map_err(other)?;
+        let mut stream = StreamOwned::new(ClientConnection::new(config, name).map_err(other)?, Early::from(server));
+        stream.conn.complete_io(&mut stream.sock)?;
+        Ok((reader(stream), lenient.is_none_or(|l| l.was_good())))
     }
 }
 

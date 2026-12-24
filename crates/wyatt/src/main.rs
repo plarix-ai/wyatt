@@ -12,6 +12,8 @@ mod disguise;
 mod files;
 mod gitattrs;
 mod guard;
+#[cfg(target_os = "linux")]
+mod logins;
 mod paths;
 #[cfg(target_os = "linux")]
 mod proxy;

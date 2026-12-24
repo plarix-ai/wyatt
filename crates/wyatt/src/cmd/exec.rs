@@ -10,7 +10,7 @@ use crate::broker;
 use crate::config::{IGNORE_FILES, IgnoreFile};
 use crate::sandbox::{self, Spec};
 #[cfg(target_os = "linux")]
-use crate::{ca, proxy};
+use crate::{ca, logins, proxy};
 use crate::{disguise, paths, secrets};
 
 /// Exit codes used by `env`, `timeout` and Docker for the same cases.
@@ -61,11 +61,11 @@ fn give_stand_ins(spec: &mut Spec, state: &Path) -> anyhow::Result<Vec<(OsString
     let made = disguise::make(state, &paths::config_dir(), &spec.project, &spec.env_files)?;
     spec.cover.extend(made.cover);
     vars.extend(made.env.into_iter().map(|(n, v)| (n.into(), v.into())));
-    if !spec.net || made.secrets.is_empty() {
+    if !spec.net || (made.secrets.is_empty() && made.logins.is_empty()) {
         return Ok(vars);
     }
     // Without the proxy the command still runs, and its keys stay made up.
-    match start_proxy(spec, state, made.secrets) {
+    match start_proxy(spec, state, made.secrets, made.logins) {
         Ok(more) => vars.extend(more),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
         Err(e) => eprintln!("wyatt: no key of the env files works in this command: {e}"),
@@ -78,6 +78,7 @@ fn start_proxy(
     spec: &mut Spec,
     state: &Path,
     secrets: Vec<disguise::Secret>,
+    logins: Vec<disguise::Login>,
 ) -> io::Result<impl Iterator<Item = (OsString, OsString)> + use<>> {
     let trust = ca::trust(&disguise::keys_dir(state))?;
     let next = ["HTTPS_PROXY", "https_proxy"].iter().find_map(|n| std::env::var(n).ok()).filter(|v| !v.is_empty());
@@ -86,11 +87,17 @@ fn start_proxy(
         notes: disguise::notes_dir(state),
         project: spec.project.clone(),
         secrets,
+        logins,
         next,
     };
     let running = proxy::start(&job)?;
     let vars = proxy::variables(&running.address, &trust);
     spec.cover.push((trust.system, trust.all));
+    if !running.servers.is_empty() {
+        for (file, text) in logins::hosts_files(&running.servers)? {
+            spec.cover.push((file.into(), disguise::keep_shown(state, &text)?));
+        }
+    }
     spec.life = Some(running.life.into());
     Ok(vars.into_iter().map(|(n, v)| (n.into(), v)))
 }
