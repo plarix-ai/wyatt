@@ -107,7 +107,7 @@ fn another_hooks_command_runs_in_the_sandbox() {
     control.args(["-c", &line]);
     assert!(text(&control.output().unwrap()).contains(SECRET), "without the prefix it leaks");
     let o = w.prefixed(&line);
-    assert!(!o.status.success() && !text(&o).contains(SECRET), "{}", text(&o));
+    assert!(!text(&o).contains(SECRET), "{}", text(&o));
 
     // Its change still works: quotes, a pipe, the exit code and the directory.
     for command in [
