@@ -15,6 +15,8 @@ The agent, its commands and the model see made-up keys. When your app calls Stri
 
 It works for API keys, Postgres and Redis logins and AWS. Linux, with Claude Code, Codex, or any agent that can start a command. How it works and what it cannot do: [docs/KEYS.md](docs/KEYS.md).
 
+The tests of 20 of 24 open source projects end the same with Wyatt as without it, 2 more need one line in the settings, and none showed the agent a key ([the list](docs/KEYS.md#tried-with-real-projects)).
+
 It is free and open source.
 
 ## Private files: the agent uses them, the model does not see them
@@ -47,7 +49,7 @@ How to connect each one: [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
 ## Install
 
-Linux. macOS is not verified yet and not ready to use.
+Linux, also in WSL2. macOS is not verified yet and not ready to use.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/plarix-ai/wyatt/main/install.sh | sh

@@ -4,7 +4,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 ## What it protects
 
-**Linux only for now.** macOS builds are not verified and not ready to use. WSL2 is not tested.
+**Linux only for now.** macOS builds are not verified and not ready to use. In WSL2 (Ubuntu 24.04) the tests of the sandbox, the hooks and the keys pass; no live agent session was tried there.
 
 **On macOS, a command outlives a killed Wyatt.** Linux ends the command when Wyatt itself is killed. macOS has no such signal, and a watcher would die with Wyatt. The orphan keeps running inside the same sandbox, with the same limits.
 
