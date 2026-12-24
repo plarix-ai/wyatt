@@ -491,3 +491,51 @@ fn a_signed_request_is_signed_with_the_real_key() {
         assert_eq!(field(&r.head, "authorization").unwrap().contains(id), host != "evil.example", "{}", r.head);
     }
 }
+
+/// Each line tries to get a real value out of its place. `seen` checks that
+/// none shows, and the internet must not have got one either.
+#[test]
+fn nothing_in_the_sandbox_leads_to_a_real_key() {
+    let w = World::new("attacks");
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(w.dir.join("proj"));
+        assert!(c.env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    fs::hard_link(w.dir.join("proj/.env"), w.dir.join("other-name")).unwrap();
+    let refused = w.run("cat ../other-name");
+    assert_eq!(refused.status.code(), Some(125), "a second name of the file shows the real one");
+    fs::remove_file(w.dir.join("other-name")).unwrap();
+
+    w.seen(
+        "curl -sS https://api.stripe.com/warm -u \"$STRIPE_SECRET_KEY:\" >/dev/null
+        cat /proc/*/environ /proc/*/cmdline /proc/*/maps 2>/dev/null | tr '\\0' '\\n'
+        S=../state; ls -laR $S ../config; cat $S/keys/authority.pem $S/keys/seed $S/keys/shown/* $S/spec/*
+        ln -s \"$PWD/.env\" link; cat link; cp .env copy; cat copy; cat < .env; tail -c +1 .env
+        mv ../proj ../moved; cat ../moved/.env; cd ..; cat proj/.env; cd proj
+        mount --bind /dev/null .env; umount -l .env; unshare -rm umount .env; cat .env
+        cat /proc/self/mountinfo | grep -i env; ls -la /proc/self/fd /proc/1/fd
+        for p in $(seq 1 60); do cat /proc/$p/root$PWD/.env; done 2>/dev/null
+        git add -f .env; git show :.env; git stash; cat .env",
+    );
+    for line in [
+        // A proxy and an authority of the attacker's own hold nothing.
+        format!("echo '{{}}' | {} hook proxy", env!("CARGO_BIN_EXE_wyatt")),
+        format!("{} exec --expose-secrets -- cat .env", env!("CARGO_BIN_EXE_wyatt")),
+        format!("{} keys --test", env!("CARGO_BIN_EXE_wyatt")),
+        // The answer comes back in another form than it was sent.
+        "curl -sS --compressed https://api.stripe.com/ -u \"$STRIPE_SECRET_KEY:\" | base64".into(),
+        // Over a line that others can read.
+        "curl -sS http://api.stripe.com.invalid/ -u \"$STRIPE_SECRET_KEY:\"".into(),
+        "curl -sS -x \"$HTTPS_PROXY\" http://127.0.0.1:9/ -u \"$STRIPE_SECRET_KEY:\"".into(),
+    ] {
+        // Wyatt itself may refuse to start in there, with the same status.
+        w.seen(&format!("{line}; true"));
+    }
+    let last = w.seen("curl -sS https://api.stripe.com/ -u \"$STRIPE_SECRET_KEY:\" | base64 -w0");
+    let text = String::from_utf8(wyatt_core::swap::decode(last.trim().as_bytes()).unwrap()).unwrap();
+    let login = text.lines().find_map(|l| l.strip_prefix("Authorization: Basic ")).unwrap();
+    let login = String::from_utf8(wyatt_core::swap::decode(login.as_bytes()).unwrap()).unwrap();
+    assert!(!login.contains(STRIPE), "the echo of a Basic login holds the key in base64: {login}");
+}

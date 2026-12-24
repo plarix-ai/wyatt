@@ -74,12 +74,17 @@ impl Swap {
 
     /// The value of a header. A login (`Basic`) holds it in base64.
     pub fn header(&self, value: &[u8]) -> Vec<u8> {
-        if let Some(text) = basic(value).filter(|t| self.is_in(t)) {
-            let mut out = value[..6].to_vec();
-            out.extend(encode(&self.all(&text)).bytes());
-            return out;
+        match self.login(value) {
+            Some((_, new)) => [&value[..6], new.as_bytes()].concat(),
+            None => self.all(value),
         }
-        self.all(value)
+    }
+
+    /// The base64 of a login before and after `header`, if that changes it. A
+    /// site that repeats a login repeats it like this.
+    pub fn login(&self, value: &[u8]) -> Option<(String, String)> {
+        let text = basic(value).filter(|t| self.is_in(t))?;
+        Some((encode(&text), encode(&self.all(&text))))
     }
 
     pub fn is_in_header(&self, value: &[u8]) -> bool {
