@@ -88,6 +88,8 @@ pub struct Dlp {
     detectors: Vec<Detector>,
     /// Longest first, so a whole encoding goes before a part of it.
     values: Vec<Known>,
+    /// Texts that no detector may take for a secret.
+    safe: Vec<String>,
 }
 
 /// One written form of a secret value.
@@ -195,7 +197,7 @@ impl Dlp {
             let group = usize::from(re.captures_len() > 1);
             detectors.push(Detector { name: name.clone(), re, group, luhn: false, key: None });
         }
-        Ok(Dlp { detectors, values: Vec::new() })
+        Ok(Dlp { detectors, values: Vec::new(), safe: Vec::new() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -215,6 +217,18 @@ impl Dlp {
         self
     }
 
+    /// Leaves these texts alone: made-up values that look like real ones.
+    pub fn with_safe(mut self, texts: Vec<String>) -> Dlp {
+        self.safe = texts;
+        self
+    }
+
+    /// Whether this is one of the safe texts, a piece of one, or one in quotes.
+    fn is_safe(&self, hit: &str) -> bool {
+        let around = |t: &String| hit.contains(t.as_str()) && hit.len() <= t.len() + 2;
+        self.safe.iter().any(|t| (hit.len() >= 8 && t.contains(hit)) || around(t))
+    }
+
     pub fn redact_str<'a>(&self, input: &'a str, found: &mut Findings) -> Cow<'a, str> {
         let mut text = Cow::Borrowed(input);
         // Before the detectors: one of them could cut a known value in half.
@@ -228,7 +242,8 @@ impl Dlp {
             }
         }
         for d in &self.detectors {
-            let spans = d.spans(&text);
+            let mut spans = d.spans(&text);
+            spans.retain(|(start, end)| !self.is_safe(&text[*start..*end]));
             if spans.is_empty() {
                 continue;
             }

@@ -1,6 +1,8 @@
 //! Puts real values in the place of stand-ins on the way out, and stand-ins in
 //! the place of real values on the way back.
 
+use std::borrow::Cow;
+
 use aho_corasick::{AhoCorasick, MatchKind};
 
 use crate::dlp::base64;
@@ -48,6 +50,10 @@ impl Swap {
         Swap { find: if from.is_empty() { None } else { build() }, from, to }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.from.is_empty()
+    }
+
     pub fn is_in(&self, text: &[u8]) -> bool {
         self.find.as_ref().is_some_and(|f| f.is_match(text))
     }
@@ -59,11 +65,18 @@ impl Swap {
         }
     }
 
+    pub fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match String::from_utf8(self.all(text.as_bytes())) {
+            Ok(new) if new != text => Cow::Owned(new),
+            _ => Cow::Borrowed(text),
+        }
+    }
+
     /// The value of a header. A login (`Basic`) holds it in base64.
     pub fn header(&self, value: &[u8]) -> Vec<u8> {
         if let Some(text) = basic(value).filter(|t| self.is_in(t)) {
             let mut out = value[..6].to_vec();
-            out.extend(base64(&self.all(&text), b"+/").bytes());
+            out.extend(encode(&self.all(&text)).bytes());
             return out;
         }
         self.all(value)
@@ -88,6 +101,11 @@ impl Swap {
 fn basic(value: &[u8]) -> Option<Vec<u8>> {
     let (scheme, rest) = value.split_at_checked(6)?;
     if scheme.eq_ignore_ascii_case(b"basic ") { decode(rest.trim_ascii()) } else { None }
+}
+
+/// Base64 in the standard alphabet.
+pub fn encode(data: &[u8]) -> String {
+    base64(data, b"+/")
 }
 
 /// Base64 in the standard or the URL alphabet, with or without padding.
