@@ -103,13 +103,13 @@ It protects secrets, not source code, and it knows secrets by name, place and pa
 
 ## Compared with other tools
 
-Checked on each project's own pages on 2026-12-23. These tools change fast; tell us if a line is wrong. Working with many agents is not a difference: nono and agent-taint do that too.
+Checked on each project's own pages on 2026-12-24. These tools change fast; tell us if a line is wrong. Putting the real key in outside the sandbox is not a difference: Claude Code, sandbox-runtime and nono do that too, for the keys and sites you list in their settings. Wyatt finds both in your `.env`. Working with many agents is not a difference either.
 
 | Tool | Better than Wyatt at | What Wyatt does differently |
 |---|---|---|
-| [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) | Built in. macOS, Linux, WSL2. Limits network by domain. Hides `~/.ssh`, `~/.aws` and other credential folders from shell commands by default | Also covers Read and Edit, and has no unsandboxed retry. Anthropic says its sandbox [is not a security boundary](https://code.claude.com/docs/en/sandboxing) |
-| [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) | Domain allowlist, credential masking, macOS, Linux, Windows. Wraps any program | Follows what a session has read. Without a settings file, sandbox-runtime leaves reads open |
-| [nono](https://github.com/nolabs-ai/nono) | Keeps API keys outside the sandbox with a proxy, per-command sandboxes, domain filtering, signed instruction files, rollback, many agents, macOS | Labels memory files by what the session had read, without anyone signing files |
+| [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) | Built in. macOS, Linux, WSL2. Limits network by domain. Hides `~/.ssh`, `~/.aws` and other credential folders from shell commands by default | Sets up the keys of a project by itself, database logins too. Also covers Read and Edit, and has no unsandboxed retry. Anthropic says its sandbox [is not a security boundary](https://code.claude.com/docs/en/sandboxing) |
+| [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) | Domain allowlist, credential masking, macOS, Linux, Windows. Wraps any program | Needs no list of keys and sites. Follows what a session has read. Without a settings file, sandbox-runtime leaves reads open |
+| [nono](https://github.com/nolabs-ai/nono) | Per-command sandboxes and credentials, keys from a keyring or a password manager, domain filtering, signed instruction files, rollback, many agents, macOS | Works from the `.env` you have. Labels memory files by what the session had read, without anyone signing files |
 | [Fence](https://github.com/fencesandbox/fence) | Network off by default with a domain allowlist, command deny rules, many agents, macOS | Also decides Read, Edit, WebFetch and MCP calls. Fence's [Claude hook](https://github.com/fencesandbox/fence/blob/main/docs/hooks.md) covers Bash and Monitor |
 | [agent-taint](https://github.com/darkobas2/agent-taint) | The same idea of session taint, for many agents, with more block rules | Keeps labels on memory files across sessions, and runs every Bash call in the sandbox, not only by option |
 

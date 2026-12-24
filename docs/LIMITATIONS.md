@@ -34,11 +34,11 @@ How it works: [KEYS.md](KEYS.md).
 
 **A site can give a key back.** If the site a key belongs to repeats it, Wyatt turns it back into the made-up one, also inside a `Basic` login. Repeated in another form (a hash, base64 of a larger text, compressed although not asked for), it shows.
 
-**Some programs do not find the way.** Programs learn of Wyatt through `HTTPS_PROXY` and the certificate variables. Java, some Go and gRPC programs, and programs with their own certificate file ignore them. They send the made-up key, the site refuses it, and nothing leaks. If the agent may have the key: `wyatt keys show NAME`.
+**Some programs do not find the way.** Programs learn of Wyatt through `HTTPS_PROXY` and the certificate variables. Java, Node before 22.21, some gRPC programs, and programs with their own certificate file ignore them. They send the made-up key, the site refuses it, and nothing leaks. If the agent may have the key: `wyatt keys show NAME`.
 
 **Some logins cannot be done for the app.** MySQL, MongoDB, SMTP and servers named by an IP address get the made-up password and refuse it. `wyatt keys` says so for each one.
 
-**Private keys sign on this computer.** The made-up one has the frame of a key and no key inside, so an app that checks it at the start may stop, and what it signs is refused. The same goes for links to S3 that the app signs for a browser, and for uploads signed chunk by chunk.
+**Private keys sign on this computer, inside the sandbox.** The made-up one has the frame of a key and no key inside, so an app that checks it at the start may stop, and what it signs is refused. The same goes for links to S3 that the app signs for a browser, and for uploads signed chunk by chunk.
 
 **What Wyatt takes for a local login is shown.** A password next to `localhost`, or a short database password with no server named, is shown to the agent.
 
