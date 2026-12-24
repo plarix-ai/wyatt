@@ -536,6 +536,12 @@ fn replace(path: &Path, old: &str, new: &str, managed: bool, dry_run: bool) -> a
     write(path, old, new, managed)
 }
 
+/// Whether Claude Code's settings of this user hold Wyatt's hooks.
+pub fn is_installed() -> anyhow::Result<bool> {
+    let (_, settings) = read(&settings_path(None, false))?;
+    Ok(installed_command(&settings).is_some())
+}
+
 pub fn install(settings: Option<PathBuf>, managed: bool, dry_run: bool) -> anyhow::Result<()> {
     let path = settings_path(settings, managed);
     let exe = std::env::current_exe()?;

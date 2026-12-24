@@ -108,8 +108,9 @@ impl Turn {
     /// The hidden env files a command sees with stand-ins: those of the project
     /// that nobody has asked to hide completely.
     pub(super) fn shown(&self, hide: &[PathBuf], config: &Config) -> Vec<PathBuf> {
+        let root = disguise::root(&self.project, &self.home);
         let closed = |p: &Path| config.is_hidden(p) || config.is_private(p);
-        let of_project = hide.iter().filter(|p| p.starts_with(&self.project) && !closed(p));
+        let of_project = hide.iter().filter(|p| p.starts_with(&root) && !closed(p));
         of_project.filter(|p| disguise::can_show(p)).cloned().collect()
     }
 

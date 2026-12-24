@@ -47,7 +47,7 @@ fn here(state: &State) -> anyhow::Result<PathBuf> {
     Ok(cwd)
 }
 
-fn config(project: &Path) -> anyhow::Result<Config> {
+pub fn config(project: &Path) -> anyhow::Result<Config> {
     config::load(&paths::config_dir(), &paths::canonical(&paths::home()), project)
 }
 

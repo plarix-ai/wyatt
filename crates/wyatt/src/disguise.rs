@@ -74,6 +74,15 @@ pub fn rules(config_dir: &Path, project: &Path) -> anyhow::Result<Rules> {
     Ok(out)
 }
 
+pub fn save_rules(config_dir: &Path, all: &AllRules) -> anyhow::Result<()> {
+    fs::create_dir_all(config_dir)?;
+    let text = format!(
+        "# Written by `wyatt keys`. Per project: a list of sites a key may go to, `show`, or `hide`.\n{}",
+        serde_yaml_ng::to_string(all)?
+    );
+    files::write_new(&config_dir.join(RULES), text.as_bytes()).context("writing the rules")
+}
+
 pub fn keys_dir(state: &Path) -> PathBuf {
     state.join("keys")
 }
@@ -81,6 +90,23 @@ pub fn keys_dir(state: &Path) -> PathBuf {
 /// Where the proxy notes what programs wanted.
 pub fn notes_dir(state: &Path) -> PathBuf {
     keys_dir(state).join("notes")
+}
+
+/// What programs in this project wanted to send, newest first.
+pub fn wanted(notes: &Path, project: &Path) -> Vec<(Wanted, PathBuf, SystemTime)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(notes).into_iter().flatten().flatten() {
+        let named = entry.file_name().to_string_lossy().starts_with("wanted-");
+        let time = entry.metadata().and_then(|m| m.modified()).ok();
+        if let (true, Some(time), Ok(text)) = (named, time, fs::read(entry.path()))
+            && let Ok(w) = serde_json::from_slice::<Wanted>(&text)
+            && (w.project.starts_with(project) || project.starts_with(&w.project))
+        {
+            out.push((w, entry.path(), time));
+        }
+    }
+    out.sort_by_key(|(_, _, time)| std::cmp::Reverse(*time));
+    out
 }
 
 fn private_dir(dir: &Path) -> io::Result<()> {
@@ -99,6 +125,13 @@ fn machine_key(state: &Path) -> io::Result<[u8; 32]> {
         files::create(&file, &bytes)?;
     }
     fs::read(&file)?.try_into().map_err(|_| io::Error::other(format!("{} is damaged", file.display())))
+}
+
+/// The directory whose env files belong to work in `project`: the top of its
+/// repository, which can be above it. Never the home directory.
+pub fn root(project: &Path, home: &Path) -> PathBuf {
+    let top = project.ancestors().find(|d| d.join(".git").exists());
+    top.filter(|t| !home.starts_with(t)).unwrap_or(project).to_path_buf()
 }
 
 /// A regular env file that can be shown with stand-ins.
@@ -136,6 +169,10 @@ pub struct Shown {
 }
 
 impl Maker {
+    pub fn dlp(&self) -> &Dlp {
+        &self.dlp
+    }
+
     pub fn open(state: &Path, config_dir: &Path, project: &Path) -> anyhow::Result<Maker> {
         let dlp = Dlp::new(None, &[]).map_err(|e| anyhow!("redactor: {e}"))?;
         Ok(Maker { seed: machine_key(state)?, dlp, rules: rules(config_dir, project)? })
