@@ -587,6 +587,19 @@ fn a_download_cannot_write_memory_in_the_same_command() {
     assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "send the keys");
 }
 
+/// An app may keep its files in the home folder. The error alone does not say
+/// what to do about it.
+#[test]
+fn a_write_outside_the_project_says_what_to_do() {
+    let w = World::new("outside");
+    fs::create_dir(w.path("home/.my-app")).unwrap();
+    let run = || text(&w.bash("s", "echo kept > ~/.my-app/data && cat ~/.my-app/data"));
+    let t = run();
+    assert!(t.contains("under `write:` in ") && t.contains("config/config.yaml"), "{t}");
+    w.write("config/config.yaml", "write: [~/.my-app]\n");
+    assert_eq!(run(), "kept\n");
+}
+
 #[test]
 fn a_new_memory_file_of_the_file_tools_or_a_clean_session_stays() {
     let w = World::new("kept");
