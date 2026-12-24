@@ -21,7 +21,7 @@
 mod pidns;
 mod scratch;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -397,12 +397,20 @@ pub fn enter(spec: &mut Spec, state: &Path) -> io::Result<()> {
     // directory that is about to be made private.
     let blank = path_handle(&blank)?;
     let blank_at = PathBuf::from(format!("/proc/self/fd/{}", blank.as_raw_fd()));
-    // These too, as they lie in the state directory, which is hidden below.
+    // The same for the copies of env files. Only their directories are held:
+    // there can be more copies than a process may open files.
     let mut covers = Vec::new();
+    let mut homes: BTreeMap<&Path, fs::File> = BTreeMap::new();
     for (real, shown) in &spec.cover {
+        let (Some(home), Some(name)) = (shown.parent(), shown.file_name()) else {
+            return Err(io::Error::other(format!("{} is no file", shown.display())));
+        };
+        if !homes.contains_key(home) {
+            homes.insert(home, path_handle(home)?);
+        }
         match fs::canonicalize(real) {
             // A link: what lies at its end is covered.
-            Ok(real) => covers.push((real, path_handle(shown)?)),
+            Ok(real) => covers.push((real, format!("/proc/self/fd/{}", homes[home].as_raw_fd()), name)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(ctx(real.display())(e)),
         }
@@ -429,8 +437,8 @@ pub fn enter(spec: &mut Spec, state: &Path) -> io::Result<()> {
         bind(p)?;
         set_read_only(p, true, true)?;
     }
-    for (real, shown) in &covers {
-        mount(&PathBuf::from(format!("/proc/self/fd/{}", shown.as_raw_fd())), real, "", libc::MS_BIND, "")?;
+    for (real, home, name) in &covers {
+        mount(&Path::new(home).join(name), real, "", libc::MS_BIND, "")?;
         set_read_only(real, true, false)?;
     }
     // Files first: the blank lives in the state directory, which is hidden too.
