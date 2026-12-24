@@ -2,6 +2,13 @@
 
 ## 2.0.0
 
+Keys: the app uses them, the agent does not see them. Linux. How to use it and what it misses: [docs/KEYS.md](docs/KEYS.md).
+
+- The agent's commands see made-up keys in the env files of the project. The real key goes only into requests to the site it belongs to.
+- Logins to remote Postgres and Redis servers, and requests signed for AWS and stores like S3, work the same way.
+- New commands: `wyatt keys` (`allow`, `show`, `hide`, `forget`, `--test`) and `wyatt add NAME`.
+- Before this, env files could not be read at all, and an app that needs a key ran only as `wyatt-secrets`, without a network.
+
 Private files: the agent can use them, the model sees labels. Claude Code on Linux. How to use it and what it misses: [docs/PRIVATE.md](docs/PRIVATE.md).
 
 - `.agentignore` lists files no agent may read. `.agentprivate` lists files that are used but never shown. `config.yaml` has `hide` and `private` for the same, machine-wide.

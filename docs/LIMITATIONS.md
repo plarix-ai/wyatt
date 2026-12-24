@@ -10,6 +10,8 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Secrets, not source code.** Ordinary files stay readable, and a session that has not touched a secret keeps the network. A manipulated agent can send your code out. If the code itself is secret, do not give the agent a network.
 
+**Programs can write only in the project, temp and package caches.** An app that keeps its data in `~/.my-app` gets a read-only error there. Add the folder under `write` in [CONFIG.md](CONFIG.md).
+
 **Not against harm that needs no secret.** The agent can delete or rewrite files in the project. Commit and push often.
 
 **Only secrets it can recognise.** Secret files are found by name, by place and by looking for keys in the project. A password in an ordinary file, a copy of a secret or an old commit in git history can be read. Add your own paths under `hide` in [CONFIG.md](CONFIG.md).
@@ -23,6 +25,26 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 **Secret variables are found by name.** Variables such as `GITHUB_TOKEN` or `DB_PASSWORD` are dropped from shell commands. A credential in a variable with an ordinary name is passed on.
 
 **Not a prompt injection detector.** Wyatt assumes the agent will be manipulated and limits what it can then do.
+
+## Keys
+
+How it works: [KEYS.md](KEYS.md).
+
+**A site that gets a key can be used with it.** The agent cannot read your Stripe key, but a manipulated agent can still ask Stripe for something with it: list customers, make a refund. Use test keys and keys with few rights for development.
+
+**A site can give a key back.** If the site a key belongs to repeats it, Wyatt turns it back into the made-up one, also inside a `Basic` login. Repeated in another form (a hash, base64 of a larger text, compressed although not asked for), it shows.
+
+**Some programs do not find the way.** Programs learn of Wyatt through `HTTPS_PROXY` and the certificate variables. Java, some Go and gRPC programs, and programs with their own certificate file ignore them. They send the made-up key, the site refuses it, and nothing leaks. If the agent may have the key: `wyatt keys show NAME`.
+
+**Some logins cannot be done for the app.** MySQL, MongoDB, SMTP and servers named by an IP address get the made-up password and refuse it. `wyatt keys` says so for each one.
+
+**Private keys sign on this computer.** The made-up one has the frame of a key and no key inside, so an app that checks it at the start may stop, and what it signs is refused. The same goes for links to S3 that the app signs for a browser, and for uploads signed chunk by chunk.
+
+**What Wyatt takes for a local login is shown.** A password next to `localhost`, or a short database password with no server named, is shown to the agent.
+
+**Values in other files are not swapped.** Keys work from env files (`.env`, `.env.local` and so on) of the project and from exported variables with a rule. A key in `config.json` or in git history is an ordinary text.
+
+**HTTP/2 only services do not work.** Wyatt speaks HTTP/1.1 to programs and sites.
 
 ## Agents
 

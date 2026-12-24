@@ -1,8 +1,21 @@
 # Wyatt
 
-Your coding agent runs on auto-approve so it stops asking. Now one poisoned README or web page can make it read your `.env` or SSH key and send it out.
+Your coding agent runs your app without seeing your API keys. One command, no change to your code or your `.env`.
 
-Wyatt keeps your secrets out of the agent's reach and off the network, with no extra prompts. It is free, open source, and works with agents through their hooks. Claude Code is the first full integration.
+```
+$ wyatt init claude && wyatt keys
+STRIPE_SECRET_KEY  hidden, goes only to api.stripe.com, files.stripe.com and 2 more
+DATABASE_URL       hidden, Wyatt logs in to ep-cool-1.eu-central-1.aws.neon.tech for the app
+JWT_SECRET         hidden, the app uses a made-up one on this computer
+ACME_TOKEN         hidden, Wyatt asks you once a program wants to send it
+Tested: a command in the sandbox read the env file and got 0 of 4 secrets.
+```
+
+The agent, its commands and the model see made-up keys. When your app calls Stripe, Wyatt puts the real key into the request, outside the sandbox. Every other site gets the made-up one. So a poisoned README or web page can make the agent read `.env` and send it out, and what goes out opens nothing.
+
+It works for API keys, Postgres and Redis logins and AWS. Linux, with Claude Code, Codex, or any agent that can start a command. How it works and what it cannot do: [docs/KEYS.md](docs/KEYS.md).
+
+It is free and open source.
 
 ## Private files: the agent uses them, the model does not see them
 
@@ -26,9 +39,9 @@ How to use it: [docs/PRIVATE.md](docs/PRIVATE.md). Try it with fake data: [demo/
 | Agent | You get | What it means | Proven by |
 |---|---|---|---|
 | Claude Code | Full | Sandboxed shell, file and web tools checked, labels across sessions, redaction, signed log | `crates/wyatt/tests/hook.rs` |
-| Codex | Most | `wyatt init codex`: sandboxed shell, checks, labels, redaction. Codex cannot ask you from a hook, so what needs approval is denied. Not run in a real Codex session yet | `crates/wyatt/tests/adapters.rs` |
+| Codex | Most | `wyatt init codex`: sandboxed shell, checks, labels, redaction. Codex cannot ask you from a hook, so what needs approval is denied | `crates/wyatt/tests/adapters.rs` |
 | Your own agent, any language | What your loop sends | `wyatt hook json`: one JSON object in, one out, before and after each tool call | `crates/wyatt/tests/adapters.rs` |
-| Anything that can start a command | Sandbox only | `wyatt exec -- <command>` hides your secrets and can cut the network. No labels, no tool checks | `crates/wyatt/tests/exec.rs`, `adapters.rs` |
+| Anything that can start a command | Sandbox only | `wyatt exec -- <command>` hides your secrets, lets the app use its keys and can cut the network. No labels, no tool checks | `crates/wyatt/tests/exec.rs`, `adapters.rs` |
 
 How to connect each one: [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
@@ -66,7 +79,7 @@ Build, test, edit and commit as before. The hook asks no questions of its own (`
 What does change:
 
 - `git push` and `gh pr create` use your login, which the agent never sees, when run as one simple command.
-- Tests and dev servers that need `.env` run as `wyatt-secrets <command>`: no network, values masked in the output, and every file they write is thrown away.
+- Tests and dev servers read `.env` and get made-up keys that work at the right sites. A program that needs the real values on this computer runs as `wyatt-secrets <command>`: no network, values masked in the output, and every file it writes is thrown away.
 
 Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), hook before and after plus sandbox: 27 ms in an empty project, 29 ms with 5000 files.
 
@@ -74,7 +87,7 @@ Cost per shell command, median of 50 runs on an i3-1115G4 laptop (Linux 7.2), ho
 
 The agent sends every tool call to `wyatt hook` (for Claude Code, `wyatt hook claude-code`). A session that read untrusted content cannot run `wyatt-secrets`, and a session that saw a secret cannot send anything out. Memory files such as `CLAUDE.md` written by an untrusted session stay labelled. `wyatt audit verify` shows whether a record was changed.
 
-The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CONFIG.md](docs/CONFIG.md).
+How keys reach only their own site is in [docs/KEYS.md](docs/KEYS.md). The full design is in [docs/DESIGN.md](docs/DESIGN.md), the settings in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## See what your agent can reach today
 

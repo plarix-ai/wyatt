@@ -43,6 +43,18 @@ Every output goes through the redactor before the model sees it. The output of e
 
 If the hook cannot decide, for any reason, the call is blocked.
 
+## Keys
+
+Before each command, `wyatt exec` reads the env files of the project, sorts every value (`wyatt_core::keys`) and writes a copy with a made-up value (a stand-in) for each secret. The copy is mounted over the file, read-only. A stand-in is worked out from the value and a random seed of this computer, so it is the same each time.
+
+If the command has a network and a key belongs to a site, `wyatt hook proxy` is started first, as a process outside the sandbox. It gets the keys on its standard input, listens on `127.0.0.1` with a login of its own, and ends with the sandbox. It opens TLS, with an authority made for this computer, only for sites a key belongs to, and for unknown sites while there is a key nobody has placed. Every other connection passes unread.
+
+- A stand-in in the path, a header or a small form or JSON body becomes the real key if the site is one of its own. In the answer, the real key becomes the stand-in.
+- The site is the one of the connection and its certificate, never the `Host` a program claims.
+- A server with a login (Postgres, Redis) gets an address of its own on this computer in an `/etc/hosts` only the sandbox sees. The proxy waits there, checks the stand-in and logs in with the real password.
+- A request signed in the manner of AWS is checked with the stand-in and signed again.
+- A key without a site stops the request with status 403 and leaves a note, which `wyatt keys` shows to the person.
+
 ## Private files
 
 `.agentignore` in the project root (gitignore syntax) lists files no agent may read; the kernel sandbox enforces it. `.agentprivate` (same syntax) lists files that may be used but are never shown. `hide` and `private` in `config.yaml` do the same machine-wide. Private never opens a hidden or secret file. The agent may not change or delete either file. Private files are hidden from every command and tool except a private command. Ignore files of other tools are not enforced, because they often list build output: `wyatt scan` names them and prints the `cp` command that turns one into `.agentignore`.
