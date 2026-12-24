@@ -32,12 +32,13 @@ use crate::audit::Audit;
 use crate::config::{self, Config};
 use crate::guard::{self, Facts, Run};
 use crate::state::{self, Ledger, SECRET, Session, State, UNTRUSTED};
-use crate::{broker, clock, paths, secrets, spec};
+use crate::{broker, clock, disguise, paths, secrets, spec};
 
-const CONTEXT: &str = "Wyatt is on. Shell commands run in a sandbox where secret files such as .env and SSH keys \
-    are hidden and writes go only to the project, temp and package caches. If a test or dev server needs the env \
-    files, run it as `wyatt-secrets <command>`: it has no network, their values are redacted and every file it writes is thrown away when it ends. When Wyatt blocks \
-    something, do not work around it; tell the user.";
+const CONTEXT: &str = "Wyatt is on. Shell commands run in a sandbox where secret files such as SSH keys are hidden \
+    and writes go only to the project, temp and package caches. In env files such as .env every secret is replaced by \
+    a made-up value of the same shape, so apps, tests and curl work as usual: on the way to the site a key belongs to, \
+    Wyatt puts the real one in. Do not ask the user to paste a key into this chat; to add one, they run \
+    `wyatt add NAME` in their own terminal. When Wyatt blocks something, do not work around it; tell the user.";
 
 const QUARANTINED: &str = "Wyatt moved an instruction or settings file that a shell command created in the project \
 into its state directory. A command may not create such a file.";
@@ -349,6 +350,18 @@ impl Turn {
         Ok(facts)
     }
 
+    /// The env file a file tool wants, with stand-ins.
+    fn env_file_as_shown(&self, facts: &Facts, config: &Config, secrets: &Secrets) -> anyhow::Result<Option<String>> {
+        let Some(path) = facts.secret_path.as_ref().map(PathBuf::from) else { return Ok(None) };
+        let files = self.shown(&secrets.hide, config);
+        if !files.contains(&path) {
+            return Ok(None);
+        }
+        disguise::remember(&self.state_dir, &self.config_dir, &self.project, &files)?;
+        let maker = disguise::Maker::open(&self.state_dir, &self.config_dir, &self.project)?;
+        Ok(maker.sort(&path)?.map(|sorted| maker.show(&sorted).text))
+    }
+
     fn extra_rule(&self, call: &Call) -> anyhow::Result<Option<wyatt_core::Overlay>> {
         let file = self.config_dir.join("policy.yaml");
         let text = match fs::read_to_string(&file) {
@@ -366,7 +379,10 @@ impl Turn {
         self.sweep()?;
         let ledger = self.state.ledger()?;
         let (secrets, private) = self.hidden(&mut config, &ledger)?;
-        let facts = self.facts(call, &config, &ledger, &secrets, &private)?;
+        let mut facts = self.facts(call, &config, &ledger, &secrets, &private)?;
+        if call.kind == Kind::Read && cfg!(target_os = "linux") {
+            facts.shown = self.env_file_as_shown(&facts, &config, &secrets)?;
+        }
         let decision = guard::decide(&call.kind, &call.input, &self.session, &config, &facts);
 
         let mut reply = Reply::default();
@@ -399,7 +415,8 @@ impl Turn {
     /// Redacts what a call returned and labels the session by it.
     fn after(mut self, call: &Call, mut output: Value) -> anyhow::Result<Reply> {
         let mut found = Findings::new();
-        dlp()?.redact_value(&mut output, &mut found);
+        let stand_ins = disguise::made(&self.state_dir, &self.project).stand_ins;
+        dlp()?.with_safe(stand_ins).redact_value(&mut output, &mut found);
         let high: Vec<&str> = found.keys().map(String::as_str).filter(|n| is_high_confidence(n)).collect();
         if !high.is_empty() {
             let why = format!("{} showed up in the output of {}", high.join(", "), call.name);

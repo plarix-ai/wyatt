@@ -360,7 +360,7 @@ fn landlock(write: &[PathBuf]) -> io::Result<()> {
 /// is always hidden, so a command cannot read the audit key or edit the log.
 ///
 /// Returns in a child process: the caller of `wyatt exec` waits outside.
-pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
+pub fn enter(spec: &mut Spec, state: &Path) -> io::Result<()> {
     let cwd = std::env::current_dir().map_err(ctx("current directory"))?;
     let blank = blank(state)?;
     // SAFETY: getuid has no preconditions.
@@ -372,7 +372,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     hide.extend(SOCKETS.iter().map(PathBuf::from));
     hide.extend(agent_sockets());
     hide.extend([format!("/run/user/{uid}"), format!("/tmp/tmux-{uid}")].map(PathBuf::from));
-    let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).collect();
+    let given: Vec<&PathBuf> = hide.iter().chain(&spec.protect).chain(&spec.env_files).collect();
     let temps = match &spec.scratch {
         Some(dir) => scratch::check(dir).and_then(|()| resolve(&scratch::temp_dirs()))?,
         None => Vec::new(),
@@ -387,7 +387,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         return Err(io::Error::other(msg));
     }
     let (pinned, links) = pins(&given, &write)?;
-    refuse_hard_links(&hidden)?;
+    refuse_hard_links(&[&hidden[..], &resolve(&spec.env_files)?].concat())?;
 
     new_namespaces(spec.net)?;
     if !spec.net {
@@ -397,6 +397,16 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     // directory that is about to be made private.
     let blank = path_handle(&blank)?;
     let blank_at = PathBuf::from(format!("/proc/self/fd/{}", blank.as_raw_fd()));
+    // These too, as they lie in the state directory, which is hidden below.
+    let mut covers = Vec::new();
+    for (real, shown) in &spec.cover {
+        match fs::canonicalize(real) {
+            // A link: what lies at its end is covered.
+            Ok(real) => covers.push((real, path_handle(shown)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ctx(real.display())(e)),
+        }
+    }
     let (changes, read_only) = match &spec.scratch {
         Some(dir) => {
             let (handle, read_only) = scratch::mount_over(dir, &write, &temps, &cwd, spec.keep)?;
@@ -418,6 +428,10 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
     for p in protect.iter().filter(there) {
         bind(p)?;
         set_read_only(p, true, true)?;
+    }
+    for (real, shown) in &covers {
+        mount(&PathBuf::from(format!("/proc/self/fd/{}", shown.as_raw_fd())), real, "", libc::MS_BIND, "")?;
+        set_read_only(real, true, false)?;
     }
     // Files first: the blank lives in the state directory, which is hidden too.
     let (dirs, files): (Vec<_>, Vec<_>) = hidden.iter().filter(there).partition(|p| p.is_dir());
@@ -441,7 +455,7 @@ pub fn enter(spec: &Spec, state: &Path) -> io::Result<()> {
         mount(&pts.join("ptmx"), Path::new("/dev/ptmx"), "", libc::MS_BIND, "")?;
     }
     new_session_keyring()?;
-    pidns::enter(changes, spec.keep)?;
+    pidns::enter(changes, spec.keep, spec.life.take())?;
     // Step back in through the new mounts, not through the old directory handle.
     std::env::set_current_dir(&cwd).map_err(ctx(cwd.display()))?;
     close_other_descriptors()?;

@@ -34,6 +34,8 @@ pub enum Kind {
 pub struct Facts {
     /// A path in the input that holds secrets.
     pub secret_path: Option<String>,
+    /// That file with stand-ins, if it is an env file.
+    pub shown: Option<String>,
     /// A path in the input that the agent must never change.
     pub protected_path: Option<String>,
     /// The call reads a file labelled untrusted.
@@ -200,6 +202,12 @@ fn built_in(kind: &Kind, input: &Value, session: &Session, config: &Config, fact
     }
     if *kind == Kind::Publish && secret {
         return closed();
+    }
+    if let (Some(path), Some(text)) = (&facts.secret_path, &facts.shown) {
+        return deny(format!(
+            "The secrets in {path} are hidden from you. Shell commands and the app see this instead, with made-up \
+             values, and Wyatt puts the real ones in on the way to the sites they belong to:\n{text}"
+        ));
     }
     if let Some(path) = &facts.secret_path {
         return deny(format!(

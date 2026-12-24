@@ -1,0 +1,384 @@
+//! Env files the way a sandboxed command sees them: every secret in them is a
+//! stand-in of the same shape. Who holds the real values is the proxy.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context as _, anyhow};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wyatt_core::dlp::{Dlp, Findings};
+use wyatt_core::envfile::{Entry, EnvFile, parse};
+use wyatt_core::keys::{Key, Rule, Rules, Use, sort};
+use wyatt_core::standin::stand_in;
+use wyatt_core::swap::Swap;
+
+use crate::{files, sandbox, secrets};
+
+/// Where a person's own decisions are, in the configuration directory.
+const RULES: &str = "keys.yaml";
+/// An env file is written by hand. What is larger stays hidden.
+const LIMIT: u64 = 1 << 20;
+/// A shorter text turns up in an answer by chance.
+const ECHO: usize = 8;
+
+/// A real value and the sites it belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Secret {
+    pub name: String,
+    pub stand_in: String,
+    pub real: String,
+    pub hosts: Vec<String>,
+    pub body: bool,
+    /// Whether it may go there. If not, a request that carries its stand-in is
+    /// stopped. Without sites, that is at any site.
+    pub open: bool,
+}
+
+/// What a program wanted and did not get.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Wanted {
+    pub project: PathBuf,
+    pub name: String,
+    pub host: String,
+}
+
+/// What a person decided, by project directory.
+pub type AllRules = BTreeMap<PathBuf, Rules>;
+
+pub fn all_rules(config_dir: &Path) -> anyhow::Result<AllRules> {
+    let file = config_dir.join(RULES);
+    match fs::read_to_string(&file) {
+        Ok(text) => {
+            let rules: Option<AllRules> =
+                serde_yaml_ng::from_str(&text).with_context(|| format!("{} is not valid", file.display()))?;
+            Ok(rules.unwrap_or_default())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AllRules::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+/// The rules of a project and of the directories it is in. The nearest counts.
+pub fn rules(config_dir: &Path, project: &Path) -> anyhow::Result<Rules> {
+    let mut all = all_rules(config_dir)?;
+    let mut out = Rules::new();
+    for dir in project.ancestors() {
+        for (name, rule) in all.remove(dir).unwrap_or_default() {
+            out.entry(name).or_insert(rule);
+        }
+    }
+    Ok(out)
+}
+
+pub fn keys_dir(state: &Path) -> PathBuf {
+    state.join("keys")
+}
+
+/// Where the proxy notes what programs wanted.
+pub fn notes_dir(state: &Path) -> PathBuf {
+    keys_dir(state).join("notes")
+}
+
+fn private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// The secret of this computer that every stand-in is made from.
+fn machine_key(state: &Path) -> io::Result<[u8; 32]> {
+    let dir = keys_dir(state);
+    private_dir(&dir)?;
+    let file = dir.join("seed");
+    if !file.exists() {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+        files::create(&file, &bytes)?;
+    }
+    fs::read(&file)?.try_into().map_err(|_| io::Error::other(format!("{} is damaged", file.display())))
+}
+
+/// A regular env file that can be shown with stand-ins.
+pub fn can_show(path: &Path) -> bool {
+    let named = path.file_name().and_then(|n| n.to_str()).is_some_and(secrets::is_env_name);
+    named && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= LIMIT)
+}
+
+/// Keys of the live service: they are used only when a person says so.
+pub fn is_production(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    name.split('.').any(|part| part == "production" || part == "prod")
+}
+
+/// One env file, sorted.
+pub struct Sorted {
+    pub path: PathBuf,
+    pub text: String,
+    pub file: EnvFile,
+    pub keys: Vec<Key>,
+}
+
+pub struct Maker {
+    seed: [u8; 32],
+    dlp: Dlp,
+    pub rules: Rules,
+}
+
+/// What a file looks like in the sandbox, and what its stand-ins stand for.
+pub struct Shown {
+    pub text: String,
+    pub secrets: Vec<Secret>,
+    /// Every stand-in, also those nothing is swapped for.
+    pub made: Vec<String>,
+}
+
+impl Maker {
+    pub fn open(state: &Path, config_dir: &Path, project: &Path) -> anyhow::Result<Maker> {
+        let dlp = Dlp::new(None, &[]).map_err(|e| anyhow!("redactor: {e}"))?;
+        Ok(Maker { seed: machine_key(state)?, dlp, rules: rules(config_dir, project)? })
+    }
+
+    /// `None` for a file that is not text.
+    pub fn sort(&self, path: &Path) -> anyhow::Result<Option<Sorted>> {
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let Ok(text) = String::from_utf8(bytes) else { return Ok(None) };
+        let file = parse(&text);
+        let keys = sort(&text, &file, &self.rules, &self.dlp);
+        Ok(Some(Sorted { path: path.to_path_buf(), text, file, keys }))
+    }
+
+    /// The exported variables a person has a rule for: name, value for the
+    /// command, and the secret if a stand-in took its place.
+    fn exported(&self, name: &str, value: &str) -> Option<(String, Option<Secret>)> {
+        let rule = self.rules.get(name)?;
+        let entry = Entry { name: name.into(), value: 0..value.len(), comment: false };
+        let file = EnvFile { entries: vec![entry], rest: Vec::new() };
+        let key = sort(value, &file, &self.rules, &self.dlp).pop()?;
+        match rule {
+            Rule::Show => Some((value.to_string(), None)),
+            Rule::Hide => None,
+            Rule::Sites(_) => {
+                let mut out = Out::default();
+                self.replace(value, &key, false, &mut out);
+                out.shown.push_str(&value[out.at..]);
+                Some((out.shown, out.secrets.pop()))
+            }
+        }
+    }
+
+    fn replace(&self, text: &str, key: &Key, production: bool, out: &mut Out) {
+        for range in &key.hidden {
+            let real = &text[range.clone()];
+            let made = stand_in(&self.seed, real);
+            out.shown.push_str(&text[out.at..range.start]);
+            out.shown.push_str(&made);
+            out.at = range.end;
+            out.made.push(made.clone());
+            let ruled = matches!(self.rules.get(&key.name), Some(Rule::Sites(_)));
+            let (hosts, body) = match &key.used {
+                Use::Sites { hosts, body, .. } => (hosts.clone(), *body),
+                Use::Unknown => (Vec::new(), false),
+                _ => continue,
+            };
+            if key.comment || real.len() < 6 {
+                continue;
+            }
+            let open = !hosts.is_empty() && (ruled || !production);
+            out.secrets.push(Secret { name: key.name.clone(), stand_in: made, real: real.into(), hosts, body, open });
+        }
+    }
+
+    pub fn show(&self, sorted: &Sorted) -> Shown {
+        let text = &sorted.text;
+        let production = is_production(&sorted.path);
+        // Keys and the text between them, in the order of the file.
+        let mut out = Out::default();
+        let mut rest = sorted.file.rest.iter().peekable();
+        let mut keys = sorted.keys.iter().filter(|k| !k.hidden.is_empty()).peekable();
+        loop {
+            let next_key = keys.peek().map_or(usize::MAX, |k| k.hidden[0].start);
+            match rest.next_if(|r| r.start < next_key) {
+                Some(r) => {
+                    // A token somebody noted down in a comment.
+                    let clean = self.dlp.redact_str(&text[r.clone()], &mut Findings::new()).into_owned();
+                    out.shown.push_str(&text[out.at..r.start]);
+                    out.shown.push_str(&clean);
+                    out.at = r.end;
+                }
+                None => match keys.next() {
+                    Some(k) => self.replace(text, k, production, &mut out),
+                    None => break,
+                },
+            }
+        }
+        out.shown.push_str(&text[out.at..]);
+        // The same value under a name that did not look like a secret.
+        let pairs: Vec<(&str, String)> = sorted
+            .keys
+            .iter()
+            .flat_map(|k| &k.hidden)
+            .map(|r| &text[r.clone()])
+            .filter(|real| real.len() >= ECHO)
+            .map(|real| (real, stand_in(&self.seed, real)))
+            .collect();
+        let again = Swap::new(pairs.iter().map(|(real, made)| (*real, made.as_str())), false);
+        let shown = String::from_utf8(again.all(out.shown.as_bytes())).unwrap_or(out.shown);
+        Shown { text: shown, secrets: out.secrets, made: out.made }
+    }
+}
+
+#[derive(Default)]
+struct Out {
+    shown: String,
+    at: usize,
+    secrets: Vec<Secret>,
+    made: Vec<String>,
+}
+
+/// Everything one sandboxed command needs.
+#[derive(Default)]
+pub struct Disguise {
+    /// A real file and what lies over it.
+    pub cover: Vec<(PathBuf, PathBuf)>,
+    pub secrets: Vec<Secret>,
+    /// Exported variables with the value the command gets.
+    pub env: Vec<(String, String)>,
+}
+
+/// The same value may stand in several files; it goes where any of them says.
+fn merge(all: Vec<Secret>) -> Vec<Secret> {
+    let mut out: Vec<Secret> = Vec::new();
+    for s in all {
+        match out.iter_mut().find(|o| o.real == s.real) {
+            None => out.push(s),
+            Some(o) if s.open && !o.open => *o = s,
+            Some(o) if s.open == o.open => {
+                o.body |= s.body;
+                let new: Vec<String> = s.hosts.into_iter().filter(|h| !o.hosts.contains(h)).collect();
+                o.hosts.extend(new);
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+pub fn make(state: &Path, config_dir: &Path, project: &Path, files: &[PathBuf]) -> anyhow::Result<Disguise> {
+    let maker = Maker::open(state, config_dir, project)?;
+    let mut out = Disguise::default();
+    let dir = keys_dir(state).join("shown");
+    if !files.is_empty() {
+        private_dir(&dir)?;
+        remove_old(&dir)?;
+    }
+    let mut all = Vec::new();
+    for path in files {
+        let shown = match maker.sort(path)? {
+            Some(sorted) => maker.show(&sorted),
+            None => Shown { text: String::new(), secrets: Vec::new(), made: Vec::new() },
+        };
+        let file = dir.join(hex::encode(Sha256::digest(&shown.text)));
+        // Read again: the name says what is in it only if nobody cut it short.
+        if fs::read(&file).ok().as_deref() == Some(shown.text.as_bytes()) {
+            fs::File::open(&file)?.set_modified(SystemTime::now())?;
+        } else {
+            files::write_new(&file, shown.text.as_bytes())?;
+        }
+        out.cover.push((path.clone(), file));
+        all.extend(shown.secrets);
+    }
+    for (name, value) in std::env::vars_os() {
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else { continue };
+        if sandbox::is_secret_env(&name)
+            && let Some((value, secret)) = maker.exported(&name, &value)
+        {
+            out.env.push((name, value));
+            all.extend(secret);
+        }
+    }
+    out.secrets = merge(all);
+    Ok(out)
+}
+
+fn remove_old(dir: &Path) -> io::Result<()> {
+    const OLD: Duration = Duration::from_secs(7 * 24 * 3600);
+    for entry in fs::read_dir(dir)?.flatten() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > OLD) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// What the redactor has to know about a project: its env files, and every
+/// stand-in that was made for it. Neither is a secret.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    pub files: Vec<PathBuf>,
+    pub stand_ins: Vec<String>,
+}
+
+fn made_file(state: &Path, project: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let name = hex::encode(&Sha256::digest(project.as_os_str().as_bytes())[..16]);
+    keys_dir(state).join("made").join(name)
+}
+
+pub fn made(state: &Path, project: &Path) -> Made {
+    fs::read(made_file(state, project)).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+}
+
+/// Remembers the stand-ins of these files before a command can print one.
+pub fn remember(state: &Path, config_dir: &Path, project: &Path, files: &[PathBuf]) -> anyhow::Result<()> {
+    const MOST: usize = 2000;
+    let old = made(state, project);
+    if files.is_empty() && old.files.is_empty() {
+        return Ok(());
+    }
+    let maker = Maker::open(state, config_dir, project)?;
+    let mut new = Made { files: files.to_vec(), stand_ins: Vec::new() };
+    for path in files {
+        if let Some(sorted) = maker.sort(path)? {
+            new.stand_ins.extend(maker.show(&sorted).made);
+        }
+    }
+    for (name, value) in std::env::vars_os() {
+        if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string())
+            && let Some((_, Some(secret))) = maker.exported(&name, &value)
+        {
+            new.stand_ins.push(secret.stand_in);
+        }
+    }
+    // A command that still runs may print one of before.
+    new.stand_ins.extend(old.stand_ins.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    new.stand_ins.retain(|s| seen.insert(s.clone()));
+    new.stand_ins.truncate(MOST);
+    if new != old {
+        let file = made_file(state, project);
+        private_dir(&keys_dir(state).join("made"))?;
+        files::write_new(&file, &serde_json::to_vec(&new)?)?;
+    }
+    Ok(())
+}
+
+/// Turns real values that show up in output anyway into their stand-ins, such
+/// as a key a program wrote to its log before Wyatt was there.
+pub fn scrubber(state: &Path, config_dir: &Path, project: &Path) -> anyhow::Result<Swap> {
+    const SURE: usize = 16;
+    let maker = Maker::open(state, config_dir, project)?;
+    let mut pairs = Vec::new();
+    for path in made(state, project).files.iter().filter(|p| p.exists()) {
+        let Some(sorted) = maker.sort(path)? else { continue };
+        for real in sorted.keys.iter().flat_map(|k| &k.hidden).map(|r| &sorted.text[r.clone()]) {
+            if real.len() >= SURE {
+                pairs.push((real.to_string(), stand_in(&maker.seed, real)));
+            }
+        }
+    }
+    Ok(Swap::new(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())), false))
+}

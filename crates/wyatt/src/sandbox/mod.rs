@@ -8,6 +8,7 @@ mod macos;
 
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::{ffi::OsString, path::Path, process::Command};
@@ -17,8 +18,8 @@ pub use macos::confine;
 
 /// Confines this process and returns `command`, ready to become it.
 #[cfg(target_os = "linux")]
-pub fn confine(spec: &Spec, state: &Path, command: &[OsString]) -> io::Result<Command> {
-    linux::enter(spec, state).map_err(apparmor_hint)?;
+pub fn confine(mut spec: Spec, state: &Path, command: &[OsString]) -> io::Result<Command> {
+    linux::enter(&mut spec, state).map_err(apparmor_hint)?;
     let mut c = Command::new(&command[0]);
     c.args(&command[1..]);
     Ok(c)
@@ -53,9 +54,19 @@ fn apparmor_hint(e: io::Error) -> io::Error {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Spec {
     /// Files and directories the command must not read. Missing ones are skipped.
     pub hide: Vec<PathBuf>,
+    /// Files the command sees with another content: the real path, and the file
+    /// that lies over it. The command can change neither.
+    pub cover: Vec<(PathBuf, PathBuf)>,
+    /// Env files, which become part of `cover` right before the command runs.
+    pub env_files: Vec<PathBuf>,
+    /// The project whose rules count for them.
+    pub project: PathBuf,
+    /// Stays open for as long as anything the command started runs.
+    pub life: Option<OwnedFd>,
     /// Paths inside a writable directory that must stay as they are.
     pub protect: Vec<PathBuf>,
     /// The only places the command may write.
