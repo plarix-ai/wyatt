@@ -468,3 +468,26 @@ fn a_key_is_added_without_showing_it() {
     );
     assert_eq!(env.matches("ACME_TOKEN").count(), 1);
 }
+
+/// curl signs with the stand-ins, and only its signature proves that Wyatt
+/// reads a request the way AWS does.
+#[test]
+fn a_signed_request_is_signed_with_the_real_key() {
+    let w = World::new("aws");
+    let secret = concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYzEXAMPLEKEY");
+    let id = concat!("AKIA", "IOSFODNN7EXAMPLE");
+    w.write("proj/.env", &format!("AWS_ACCESS_KEY_ID={id}\nAWS_SECRET_ACCESS_KEY={secret}\n"));
+    let sign =
+        "curl -sS -o /dev/null --user \"$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY\" --aws-sigv4 aws:amz:eu-west-1";
+    for (rest, host) in [
+        (":s3 'https://b.s3.eu-west-1.amazonaws.com/a%20b/c.txt?versions=&max-keys=2'", "b.s3.eu-west-1.amazonaws.com"),
+        (":dynamodb https://dynamodb.eu-west-1.amazonaws.com/ -d '{\"a\":1}'", "dynamodb.eu-west-1.amazonaws.com"),
+        (":sts https://evil.example/", "evil.example"),
+    ] {
+        w.seen(&format!("{sign}{rest}"));
+        let r = w.net.took().remove(0);
+        assert_eq!(r.host, host);
+        assert!(!r.head.contains(secret));
+        assert_eq!(field(&r.head, "authorization").unwrap().contains(id), host != "evil.example", "{}", r.head);
+    }
+}

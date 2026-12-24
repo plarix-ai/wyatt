@@ -33,6 +33,8 @@ pub struct Secret {
     pub real: String,
     pub hosts: Vec<String>,
     pub body: bool,
+    /// It signs requests and is never in one itself.
+    pub signs: bool,
     /// Whether it may go there. If not, a request that carries its stand-in is
     /// stopped. Without sites, that is at any site.
     pub open: bool,
@@ -226,7 +228,9 @@ impl Maker {
             out.at = range.end;
             out.made.push(made.clone());
             let ruled = matches!(self.rules.get(&key.name), Some(Rule::Sites(_)));
+            let signs = matches!(&key.used, Use::Signs(_));
             let (hosts, body) = match &key.used {
+                Use::Signs(hosts) if !hosts.is_empty() => (hosts.clone(), false),
                 Use::Login(server) if !key.comment && (ruled || !production) => {
                     self.log_in(key, server, real, made, out);
                     continue;
@@ -239,7 +243,15 @@ impl Maker {
                 continue;
             }
             let open = !hosts.is_empty() && (ruled || !production);
-            out.secrets.push(Secret { name: key.name.clone(), stand_in: made, real: real.into(), hosts, body, open });
+            out.secrets.push(Secret {
+                name: key.name.clone(),
+                stand_in: made,
+                real: real.into(),
+                hosts,
+                body,
+                signs,
+                open,
+            });
         }
     }
 
@@ -249,7 +261,7 @@ impl Maker {
         if let Some((_, rest)) = server.host.split_once('.').filter(|_| server.host.ends_with(".neon.tech")) {
             let hosts = vec![server.host.clone(), format!("api.{rest}")];
             let (name, stand_in, real) = (key.name.clone(), made.clone(), real.to_string());
-            out.secrets.push(Secret { name, stand_in, real, hosts, body: false, open: true });
+            out.secrets.push(Secret { name, stand_in, real, hosts, body: false, signs: false, open: true });
         }
         // An address is not looked up, so nothing can send the program here.
         let by_name = server.host.parse::<std::net::IpAddr>().is_err();
