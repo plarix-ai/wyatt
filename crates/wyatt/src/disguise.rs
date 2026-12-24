@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use wyatt_core::dlp::{Dlp, Findings};
 use wyatt_core::envfile::{Entry, EnvFile, parse};
 use wyatt_core::keys::{Key, Rule, Rules, Server, Speaks, Use, sort};
+use wyatt_core::private_key;
 use wyatt_core::standin::stand_in;
 use wyatt_core::swap::Swap;
 
@@ -222,7 +223,10 @@ impl Maker {
     fn replace(&self, text: &str, key: &Key, production: bool, out: &mut Out) {
         for range in &key.hidden {
             let real = &text[range.clone()];
-            let made = stand_in(&self.seed, real);
+            // Nothing is ever swapped for a key that signs here, so all of a kind
+            // can share one.
+            let valid = matches!(&key.used, Use::Signs(h) if h.is_empty()).then(|| private_key::stand_in(real));
+            let made = valid.flatten().unwrap_or_else(|| stand_in(&self.seed, real));
             out.shown.push_str(&text[out.at..range.start]);
             out.shown.push_str(&made);
             out.at = range.end;

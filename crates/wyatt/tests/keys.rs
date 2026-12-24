@@ -394,6 +394,21 @@ fn programs_need_no_settings() {
     assert!(done.contains(&"python3"), "{done:?}");
 }
 
+/// Firebase, GitHub apps and SAML check their private key when they start.
+#[test]
+fn a_private_key_is_replaced_by_a_valid_one() {
+    let make = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"];
+    let Ok(made) = Command::new("openssl").args(make).output() else {
+        return eprintln!("skipped: there is no openssl here");
+    };
+    let real = String::from_utf8(made.stdout).unwrap();
+    let w = World::new("private");
+    w.write("proj/.env", &format!("FIREBASE_PRIVATE_KEY=\"{}\"\n", real.replace('\n', "\\n")));
+    let got = w.seen("printf %b \"$FIREBASE_PRIVATE_KEY\" | openssl pkey -check -noout; cat .env");
+    assert!(got.contains("Key is valid"), "{got}");
+    assert!(real.lines().filter(|l| l.len() == 64).all(|l| !got.contains(l)), "{got}");
+}
+
 #[test]
 fn a_person_lists_and_decides() {
     let w = World::new("command");

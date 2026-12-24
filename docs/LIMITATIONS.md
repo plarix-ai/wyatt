@@ -42,11 +42,11 @@ How it works: [KEYS.md](KEYS.md).
 
 **Some logins cannot be done for the app.** MySQL, MongoDB, SMTP and servers named by an IP address get the made-up password and refuse it. `wyatt keys` says so for each one.
 
-**Private keys sign on this computer, inside the sandbox.** The made-up one has the frame of a key and no key inside, so an app that checks it at the start may stop, and what it signs is refused. The same goes for links to S3 that the app signs for a browser, and for uploads signed chunk by chunk.
+**Private keys sign on this computer, inside the sandbox.** In its place the app gets a valid key of the same kind (RSA, P-256, Ed25519) that everybody can read in [the source](../crates/wyatt-core/made-up). So the app starts, but what it signs is refused by others: Google, GitHub or Apple logins with a private key do not work, and a check against a certificate fails. Other kinds of keys get a frame with no key inside. The same goes for links to S3 that the app signs for a browser, and for uploads signed chunk by chunk.
 
 **What Wyatt takes for a local login is shown.** A password next to `localhost`, or a short database password with no server named, is shown to the agent.
 
-**Values in other files are not swapped.** Keys work from env files (`.env`, `.env.local` and so on) of the project and from exported variables with a rule. A key in `config.json` or in git history is an ordinary text.
+**Values in other files are not swapped.** Keys work from env files (`.env`, `.env.local` and so on) of the project and from exported variables with a rule. A key in `config.json` or in git history is an ordinary text. Key files such as `oauth-private.key` or `service-account.json` are closed, so an app that reads one stops: if the key was made for development only, list the file under `show` in [CONFIG.md](CONFIG.md).
 
 **HTTP/2 only services do not work.** Wyatt speaks HTTP/1.1 to programs and sites.
 
