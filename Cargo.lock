@@ -1197,6 +1197,7 @@ dependencies = [
  "ignore",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -29,5 +29,6 @@ wyatt-core = { path = "../wyatt-core" }
 # Ring needs a C compiler for its target, and the proxy runs only here.
 [target.'cfg(target_os = "linux")'.dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"

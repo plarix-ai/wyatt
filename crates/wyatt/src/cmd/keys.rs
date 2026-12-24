@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, bail};
 use wyatt_core::envfile::parse;
-use wyatt_core::keys::{Key, Rule, Use, sort};
+use wyatt_core::keys::{Key, Rule, Speaks, Use, sort};
 
 use crate::disguise::{self, Maker};
 use crate::term::{bold, dim, green, pad, printable, yellow};
@@ -59,8 +59,14 @@ fn fate(key: &Key, production: bool, ruled: bool) -> String {
         Use::Sites { hosts, .. } => format!("hidden, goes only to {}", hosts_of(hosts)),
         Use::Stays if ruled => "hidden, goes nowhere, as you said".into(),
         Use::Stays => "hidden, the app uses a made-up one on this computer".into(),
-        Use::Login(host) => {
-            format!("hidden, so {host} refuses the login. If the agent may have it: wyatt keys show {name}")
+        Use::Login(s) if production && !ruled => {
+            format!("hidden and closed, as it is for production. To open: wyatt keys allow {name} {}", s.host)
+        }
+        Use::Login(s) if s.speaks != Speaks::Other && s.host.parse::<std::net::IpAddr>().is_err() => {
+            format!("hidden, Wyatt logs in to {} for the app", s.host)
+        }
+        Use::Login(s) => {
+            format!("hidden, so {} refuses the login. If the agent may have it: wyatt keys show {name}", s.host)
         }
         Use::Signs => format!("hidden, so what it signs is refused. If the agent may have it: wyatt keys show {name}"),
         Use::Unknown => "hidden, Wyatt asks you once a program wants to send it".into(),
@@ -91,6 +97,9 @@ fn ask(question: &str) -> anyhow::Result<bool> {
 
 /// `wyatt keys`.
 pub fn list(test: bool) -> anyhow::Result<()> {
+    // `wyatt keys | head` ends quietly.
+    // SAFETY: the default action of a signal needs no handler.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let at = place()?;
     let maker = Maker::open(&at.state, &at.config, &at.project)?;
     if at.env_files.is_empty() {
@@ -264,6 +273,7 @@ pub fn allow(name: &str, sites: &[String]) -> anyhow::Result<()> {
     // Sites it goes to already stay.
     let known = keys.iter().filter_map(|k| match &k.used {
         Use::Sites { hosts, .. } => Some(hosts.clone()),
+        Use::Login(s) => Some(vec![s.host.clone()]),
         _ => None,
     });
     let mut hosts: Vec<String> = known.flatten().collect();
