@@ -1,0 +1,338 @@
+[
+ {
+  "name": "laravel/laravel",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\n",
+  "test": "php artisan test",
+  "start": [
+   "php artisan serve --port 8123",
+   "http://127.0.0.1:8123/"
+  ],
+  "commit": "a61022aaf79c999f26d5e3054ec5cd59d7cce6a2"
+ },
+ {
+  "name": "monicahq/monica",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "DB_CONNECTION": "sqlite"
+  },
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nmkdir -p public/build\n[ -f public/build/manifest.json ] || echo '{}' > public/build/manifest.json\n",
+  "test": "php artisan test",
+  "commit": "6dae63673a659798a4ae629a454e9074a4c1d311"
+ },
+ {
+  "name": "cachethq/cachet",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "DB_CONNECTION": "sqlite"
+  },
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\n",
+  "test": "php artisan test",
+  "start": [
+   "php artisan serve --port 8123",
+   "http://127.0.0.1:8123/"
+  ],
+  "commit": "9de56b67a50e50314bf0d49ed0d3c260380fcfa9"
+ },
+ {
+  "name": "thedevdojo/wave",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "DB_CONNECTION": "sqlite"
+  },
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nphp artisan migrate --force\nphp artisan db:seed --force\nnpm ci --no-audit --no-fund\nnpm run build\n",
+  "test": "vendor/bin/pest",
+  "start": [
+   "php artisan serve --port 8123",
+   "http://127.0.0.1:8123/"
+  ],
+  "commit": "a895f116458394fd8779549a34b8c0f807dff86c"
+ },
+ {
+  "name": "koel/koel",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\n",
+  "test": "php artisan test tests/Unit",
+  "commit": "4f8753e1329a7212d022bff0b07560a569d90976"
+ },
+ {
+  "name": "BookStackApp/BookStack",
+  "php": "8.4",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "DB_DATABASE": "bookstack",
+   "DB_USERNAME": "root",
+   "DB_PASSWORD": "root"
+  },
+  "setup": "sudo systemctl start mysql\nmysql -uroot -proot -e \"create database bookstack; create database \\`bookstack-test\\`; create user 'bookstack-test'@'localhost' identified with mysql_native_password by 'bookstack-test'; grant all on \\`bookstack-test\\`.* to 'bookstack-test'@'localhost'\" || mysql -uroot -proot -e \"create user 'bookstack-test'@'localhost' identified by 'bookstack-test'; grant all on \\`bookstack-test\\`.* to 'bookstack-test'@'localhost'\"\ncomposer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\nphp artisan migrate --force -n --database=mysql_testing\nphp artisan db:seed --force -n --class=DummyContentSeeder --database=mysql_testing\nphp artisan migrate --force -n\n",
+  "test": "vendor/bin/phpunit tests/Api tests/Auth",
+  "start": [
+   "php artisan serve --port 8123",
+   "http://127.0.0.1:8123/login"
+  ],
+  "commit": "173fd868bc41f676d291984c444b8acca4537c36"
+ },
+ {
+  "name": "solidtime-io/solidtime",
+  "php": "8.3",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=root -e POSTGRES_USER=root -e POSTGRES_DB=laravel postgres:16\nsleep 6\ncomposer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\nnpm ci --no-audit --no-fund\nnpm run build\n",
+  "test": "php artisan test --testsuite=Unit",
+  "set": {
+   "DB_HOST": "127.0.0.1",
+   "DB_TEST_HOST": "127.0.0.1"
+  },
+  "commit": "b4ee40a3c727c8a2da05e9f06ead62c4ac3aeeba"
+ },
+ {
+  "name": "ChatGPTNextWeb/NextChat",
+  "node": "20",
+  "env": {
+   ".env.template": ".env.local"
+  },
+  "setup": "npm i -g yarn@1.22.19\nyarn install --frozen-lockfile\nyarn mask\n",
+  "test": "yarn test:ci",
+  "start": [
+   "npx next dev -p 8124",
+   "http://127.0.0.1:8124/"
+  ],
+  "commit": "1d3dc331512929a4b1d3e82354e72acce33b5c7a"
+ },
+ {
+  "name": "boxyhq/saas-starter-kit",
+  "node": "22",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "npm ci --no-audit --no-fund\nnpx prisma generate\n",
+  "test": "npm test",
+  "start": [
+   "npx next dev -p 8124",
+   "http://127.0.0.1:8124/auth/login"
+  ],
+  "commit": "abc9b686823cbfb4973c79bc36fea37a3244be6c"
+ },
+ {
+  "name": "dimthink/PriceAI",
+  "node": "24",
+  "env": {
+   ".env.example": ".env.local"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "commit": "005f26d451c8b22ab430c1267dc287a69d55d354"
+ },
+ {
+  "name": "srizzon/git-city",
+  "node": "22",
+  "env": {
+   ".env.example": ".env.local"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "commit": "bcc89729d3dd7290afe8bfa86aaf746edc2601c5"
+ },
+ {
+  "name": "ArnasDon/wacrm",
+  "node": "22",
+  "env": {
+   ".env.example": ".env.local"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "start": [
+   "npx next dev -p 8124",
+   "http://127.0.0.1:8124/login"
+  ],
+  "commit": "d5b642f01c03696e4fa9b886e89721cfa82b1ba5"
+ },
+ {
+  "name": "melgarafael/DeskcommCRM",
+  "node": "22",
+  "env": {
+   ".env.example": ".env.local"
+  },
+  "setup": "npm i -g pnpm@9.15.9\npnpm install --frozen-lockfile\n",
+  "test": "pnpm test:unit",
+  "commit": "d5dfa4581e99ca20f4e1cdd97e4c784c0cca68f3"
+ },
+ {
+  "name": "alsk1992/CloddsBot",
+  "node": "22",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "commit": "c930628c47a4a745f497e29035a3b64622f97cc7"
+ },
+ {
+  "name": "fathah/hermes-desktop",
+  "node": "24",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "npm ci --no-audit --no-fund\n",
+  "test": "npm test",
+  "commit": "fc082a9d73c49be1098d664f71882dc337592309"
+ },
+ {
+  "name": "danielfsousa/express-rest-boilerplate",
+  "node": "16",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "MONGO_URI_TESTS": "mongodb://127.0.0.1:27017/tests",
+   "MONGO_URI": "mongodb://127.0.0.1:27017/dev"
+  },
+  "setup": "docker run -d -p 27017:27017 mongo:4.4\nnpm i -g yarn\nyarn install --frozen-lockfile --ignore-engines\n",
+  "test": "npx cross-env NODE_ENV=test npx mocha --timeout 20000 --exit --recursive src/api/tests",
+  "commit": "b8bed6d7cfce3cf2ef89ec1b5e47b52dfc50e874"
+ },
+ {
+  "name": "karakeep-app/karakeep",
+  "node": "24",
+  "env": {
+   ".env.sample": ".env"
+  },
+  "setup": "npm i -g pnpm@11.28.9\npnpm install --frozen-lockfile\n",
+  "test": "pnpm --filter '@karakeep/shared' --filter '@karakeep/trpc' test",
+  "commit": "c1f6ede80d5b9c5caf48500f4eaacb0a0e300177"
+ },
+ {
+  "name": "leon-ai/leon",
+  "node": "24",
+  "env": {
+   ".env.sample": ".env"
+  },
+  "setup": "npm i -g pnpm\npnpm install --frozen-lockfile --ignore-scripts\n",
+  "test": "pnpm run test:unit",
+  "commit": "8dbe0145b7b09ea3bf7a1326adbac49f3c25f142"
+ },
+ {
+  "name": "xtekky/gpt4free",
+  "python": "3.12",
+  "env": {
+   "example.env": ".env"
+  },
+  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r requirements-min.txt\n",
+  "test": ".venv/bin/python -m etc.unittest",
+  "commit": "433c70da4c85abc975212bac54986c4836f09ed8"
+ },
+ {
+  "name": "lucasastorian/llmwiki",
+  "python": "3.12",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "python -m venv .venv\n.venv/bin/pip -q install -r api/requirements.txt pytest pytest-asyncio httpx\n",
+  "test": ".venv/bin/python -m pytest -q tests/unit",
+  "commit": "4d887e8378237fd4042ccd268a731059b6b87f20"
+ },
+ {
+  "name": "bytedance/deer-flow",
+  "python": "3.12",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "pip -q install uv\ncp -n config.example.yaml config.yaml\ncd backend\nuv sync --all-groups\n",
+  "test": "cd backend && uv run pytest -q -x tests",
+  "commit": "c46bda873d06875ecd9aae40091f76c5607a795f"
+ },
+ {
+  "name": "NousResearch/hermes-agent",
+  "python": "3.12",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "pip -q install uv\nuv venv\nuv pip install -e '.[dev]'\n",
+  "test": "uv run --no-sync pytest -q tests/tools -x",
+  "commit": "ccf7a54a5d3160e92fe5323267afe8e1a9c9337e"
+ },
+ {
+  "name": "browser-use/browser-use",
+  "python": "3.12",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "pip -q install uv\nuv sync --all-extras --dev\n",
+  "test": "uv run --no-sync pytest -q tests/ci/security tests/ci/models",
+  "commit": "68dd14f0b5203a086dac0f50acee6b3322e4bd7f"
+ },
+ {
+  "name": "IBM/mcp-context-forge",
+  "python": "3.12",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "pip -q install uv\nuv venv\nuv pip install -e '.[dev]'\n",
+  "test": "uv run --no-sync pytest -q tests/unit/mcpgateway/utils",
+  "commit": "336b7f350acc61550cbad85779355df455d55fa8"
+ },
+ {
+  "name": "nextlevelbuilder/goclaw",
+  "go": "stable",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "go build ./...\n",
+  "test": "go test ./...",
+  "commit": "1b4459e6a1469d80832361ed600c4563a10326be"
+ },
+ {
+  "name": "Tencent/WeKnora",
+  "go": "stable",
+  "env": {
+   ".env.example": ".env"
+  },
+  "setup": "go vet ./internal/types/... >/dev/null 2>&1 || true\ngo build ./internal/...\n",
+  "test": "go test ./internal/types/... ./internal/utils/... ./internal/config/...",
+  "commit": "3d8a814284a4622f48c9353df37044d3c8265142"
+ },
+ {
+  "name": "supabase/auth",
+  "go": "stable",
+  "env": {
+   "example.env": ".env"
+  },
+  "setup": "docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=root postgres:15\nsleep 6\ndocker exec -i pg psql -U postgres < hack/init_postgres.sql 2>/dev/null || true\ngo build ./...\n",
+  "test": "go test ./internal/conf/... ./internal/crypto/... ./internal/utilities/...",
+  "commit": "513f51435e080d9c41b2844ff1ed007a2b198192"
+ },
+ {
+  "name": "chatwoot/chatwoot",
+  "ruby": "yes",
+  "env": {
+   ".env.example": ".env"
+  },
+  "set": {
+   "REDIS_URL": "redis://127.0.0.1:6379",
+   "POSTGRES_HOST": "127.0.0.1",
+   "POSTGRES_USERNAME": "postgres",
+   "POSTGRES_PASSWORD": "root"
+  },
+  "setup": "docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=root pgvector/pgvector:pg16\ndocker run -d -p 6379:6379 redis:7\nsleep 6\nRAILS_ENV=test bundle exec rake db:create db:schema:load\n",
+  "test": "RAILS_ENV=test bundle exec rspec spec/models",
+  "commit": "6241add48e2caad8f203ebca0c1d5277b6f44435"
+ }
+]
