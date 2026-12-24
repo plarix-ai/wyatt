@@ -1,0 +1,159 @@
+# Real projects, with and without Wyatt. Started by hand, or by a push to a
+# branch whose name starts with gate/. Their code runs with a token that can
+# only read this public repository.
+name: projects
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: One project (owner/name), or empty for all
+        default: ""
+  push:
+    branches: ["gate/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: projects-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      projects: ${{ steps.list.outputs.projects }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: The test programs, for WSL
+        run: |
+          cargo test --locked --no-run -p wyatt --test exec --test keys --test hook
+          mkdir -p out
+          tar -czf out/tests.tgz "$PWD/target/debug/wyatt" $(find "$PWD/target/debug" -type f -perm -u+x \
+            \( -name 'exec-*' -o -name 'keys-*' -o -name 'hook-*' \) ! -name '*.so' ! -name '*.d')
+      - name: A release, packed as the real ones are
+        run: |
+          mkdir stage
+          cp target/x86_64-unknown-linux-musl/release/wyatt stage/
+          cp packaging/apparmor/wyatt stage/wyatt.apparmor
+          packaging/package.sh stage x86_64-unknown-linux-musl out
+          cp install.sh stage/wyatt out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wyatt
+          path: out
+      - id: list
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          jq -c --arg only "$ONLY" '[.[] | select($only == "" or .name == $only) | {name, php, node, python, go, ruby}]' \
+            .github/projects/projects.json | sed 's/^/projects=/' >> "$GITHUB_OUTPUT"
+
+  project:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    name: ${{ matrix.project.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.build.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wyatt
+          path: out
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        if: matrix.project.php
+        with:
+          php-version: ${{ matrix.project.php }}
+          coverage: none
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.project.node
+        with:
+          node-version: ${{ matrix.project.node }}
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.project.python
+        with:
+          python-version: ${{ matrix.project.python }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.project.go
+        with:
+          go-version: ${{ matrix.project.go }}
+          cache: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        if: matrix.project.ruby
+        with:
+          ruby-version: ${{ matrix.project.ruby }}
+      - name: Install Wyatt
+        run: |
+          install -D -m 755 out/wyatt ~/.local/bin/wyatt
+          sudo install -m 644 packaging/apparmor/wyatt /etc/apparmor.d/wyatt
+          sudo apparmor_parser -r /etc/apparmor.d/wyatt
+      - run: python3 -I .github/projects/run.py .github/projects/projects.json '${{ matrix.project.name }}' "$HOME/project" "$HOME/.local/bin/wyatt"
+
+  first-minute:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wyatt
+          path: out
+      - name: From nothing to the proof, on a fresh machine
+        run: |
+          python3 -m http.server 8137 --bind 127.0.0.1 --directory out >/dev/null 2>&1 &
+          sleep 2
+          mkdir -p app && cd app && git init -q .
+          printf 'STRIPE_SECRET_KEY=sk_%s_%s\nACME_TOKEN=%s\nPORT=3000\n' test "$(openssl rand -hex 16)" "$(openssl rand -hex 20)" > .env
+          start=$(date +%s%N)
+          curl -fsSL http://127.0.0.1:8137/install.sh | WYATT_BASE_URL=http://127.0.0.1:8137 sh | tee ../said
+          bash -c "$(sed -n 's/^  sudo /sudo /p' ../said)"
+          export PATH="$HOME/.local/bin:$PATH"
+          wyatt init claude
+          wyatt keys | tee ../keys
+          echo "from the first command to the proof: $(( ($(date +%s%N) - start) / 1000000 )) ms" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep 'got 0 of 2 secrets' ../keys
+
+  wsl2:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: wsl-bash {0}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wyatt
+          path: out
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: curl git python3 ruby nodejs openssh-client file
+      - name: The same tests as on Linux
+        run: |
+          uname -r; cat /sys/kernel/security/lsm; echo
+          useradd -m me
+          tar -xzf out/tests.tgz -C /
+          chown -R me /home/runner
+          cd /home/runner/work/wyatt/wyatt
+          code=0
+          for t in exec keys hook; do
+            for f in $(find target/debug -type f -perm -u+x -name "$t-*"); do
+              su me -c "cd /home/runner/work/wyatt/wyatt && TMPDIR=/var/tmp $PWD/$f" || code=1
+            done
+          done
+          exit $code
