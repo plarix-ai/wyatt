@@ -26,9 +26,10 @@ pub fn hide_secrets(hide: &mut Vec<PathBuf>, show: &[PathBuf]) -> io::Result<Vec
     let here = std::env::current_dir()?.canonicalize()?;
     let found = secrets::find(&paths::home(), &here)?;
     let found = found.into_iter().map(|s| s.path).filter(|p| !show.iter().any(|s| p.starts_with(s)));
+    let root = disguise::root(&here, &paths::canonical(&paths::home()));
     let disguise = |p: &PathBuf| {
         let named = given.iter().any(|h| p.starts_with(h));
-        cfg!(target_os = "linux") && p.starts_with(&here) && !named && disguise::can_show(p)
+        cfg!(target_os = "linux") && p.starts_with(&root) && !named && disguise::can_show(p)
     };
     let (env_files, others): (Vec<_>, Vec<_>) = found.partition(disguise);
     hide.extend(others);

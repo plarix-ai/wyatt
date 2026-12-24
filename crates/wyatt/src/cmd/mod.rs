@@ -4,6 +4,7 @@ pub mod codex;
 pub mod exec;
 pub mod hook;
 pub mod init;
+pub mod keys;
 pub mod labels;
 pub mod policy;
 pub mod private;

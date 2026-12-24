@@ -187,11 +187,38 @@ enum Cmd {
         #[arg(long)]
         table: bool,
     },
+    /// List the keys of this project and where each one may go.
+    Keys {
+        /// Ask each known site one harmless question with the real key and with the stand-in.
+        #[arg(long)]
+        test: bool,
+        #[command(subcommand)]
+        cmd: Option<KeysCmd>,
+    },
+    /// Type a key into the env file yourself, so it never enters a chat.
+    Add {
+        name: String,
+        /// The env file [default: the one that has the name, else .env]
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Name private values, or list their labels.
     Private {
         #[command(subcommand)]
         cmd: PrivateCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Let a key go to these sites. Without one: to those Wyatt knows for it.
+    Allow { name: String, site: Vec<String> },
+    /// Let the agent see the real value.
+    Show { name: String },
+    /// Hide a value and send it nowhere.
+    Hide { name: String },
+    /// Drop your rule for a key.
+    Forget { name: String },
 }
 
 #[derive(Subcommand)]
@@ -406,6 +433,14 @@ fn main() -> ExitCode {
         Cmd::Trust { target } => ok(cmd::labels::trust(&target)),
         Cmd::Show { file } => ok(cmd::private::show(file.as_deref())),
         Cmd::Label { text, table } => ok(cmd::private::label(text, table)),
+        Cmd::Keys { test, cmd } => ok(match cmd {
+            None => cmd::keys::list(test),
+            Some(KeysCmd::Allow { name, site }) => cmd::keys::allow(&name, &site),
+            Some(KeysCmd::Show { name }) => cmd::keys::show(&name),
+            Some(KeysCmd::Hide { name }) => cmd::keys::hide(&name),
+            Some(KeysCmd::Forget { name }) => cmd::keys::forget(&name),
+        }),
+        Cmd::Add { name, file } => ok(cmd::keys::add(&name, file)),
         Cmd::Private { cmd: PrivateCmd::Add { value } } => ok(cmd::private::add(&value)),
         Cmd::Private { cmd: PrivateCmd::List { show } } => ok(cmd::private::list(show)),
         Cmd::Audit { state, cmd } => {

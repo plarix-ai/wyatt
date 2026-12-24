@@ -19,6 +19,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 const STRIPE: &str = concat!("sk_", "test_aB3dE6gH9jK2mN5pQ8sT1vW4");
 const LIVE: &str = concat!("sk_", "live_zY8xW5vU2tS9rQ6pO3nM7lK4");
 const OPENAI: &str = concat!("sk-", "proj-Zx8Kq2Lm5Np7Rt9Vw3Yb6Dc4Fg1Hj0Ks8Lq2Mz5Nx7Pv9R");
+const GROQ: &str = concat!("gsk", "_aB3dE6gH9jK2mN5pQ8sT1vW4xY7zC0eF3hJ6kM9n");
 const ACME: &str = "Kq82hZxP7wLmN4vB9tRy";
 const SESSION: &str = "f3a91c7e5b2d486019cafe77d1e2b3c4";
 
@@ -378,4 +379,92 @@ fn programs_need_no_settings() {
         done.push(program);
     }
     assert!(done.contains(&"python3"), "{done:?}");
+}
+
+#[test]
+fn a_person_lists_and_decides() {
+    let w = World::new("command");
+    let keys = |args: &[&str]| {
+        let out = w.wyatt().arg("keys").args(args).env("TERM", "dumb").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(![STRIPE, OPENAI, ACME, SESSION].iter().any(|real| text.contains(real)), "leaked: {text}");
+        (out.status.success(), text)
+    };
+    let (_, text) = keys(&[]);
+    for line in [
+        "OPENAI_API_KEY     hidden, goes only to api.openai.com",
+        "ACME_TOKEN         hidden, Wyatt asks you once a program wants to send it",
+        "SESSION_SECRET     hidden, the app uses a made-up one on this computer",
+        "DATABASE_URL       opens only this computer, works as before",
+        "Not secrets, shown as they are: PORT",
+        "got 0 of 4 secrets",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+
+    let send = "curl -sS https://api.acme.example/ -H \"Authorization: Bearer $ACME_TOKEN\"";
+    w.seen(send);
+    assert!(keys(&[]).1.contains("a program wanted to send ACME_TOKEN to api.acme.example"));
+    assert!(!keys(&["allow", "ACME_TOKEN"]).0, "nobody knows a site for it");
+    assert!(!keys(&["allow", "ACME_TOKEN", "*"]).0);
+    assert!(keys(&["allow", "ACME_TOKEN", "https://api.acme.example/v1"]).0);
+    assert!(!keys(&[]).1.contains("wanted to send"));
+    w.seen(send);
+    assert!(w.net.took()[0].head.contains(ACME));
+
+    // A command in the sandbox cannot decide.
+    let shown = w.seen(&format!("{} keys show OPENAI_API_KEY; echo done", env!("CARGO_BIN_EXE_wyatt")));
+    assert!(shown.contains("done") && !shown.contains("sees the real"), "{shown}");
+
+    assert!(keys(&["hide", "OPENAI_API_KEY"]).0);
+    w.seen("curl -sS https://api.openai.com/ -H \"Authorization: Bearer $OPENAI_API_KEY\"");
+    assert!(!w.net.took()[0].head.contains(OPENAI));
+    assert!(keys(&["show", "ACME_TOKEN"]).0);
+    let out = w.run("printf %s \"$ACME_TOKEN\"");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), ACME);
+    assert!(keys(&["forget", "ACME_TOKEN"]).0);
+    assert_ne!(w.stand_in("ACME_TOKEN"), ACME);
+}
+
+#[test]
+fn an_exported_key_needs_a_word_of_the_person() {
+    let w = World::new("exported");
+    let run = || {
+        let mut c = w.wyatt();
+        c.env("GROQ_API_KEY", GROQ).args(["exec", "--write", ".", "--", "bash", "-c"]);
+        c.arg(
+            "printf '%s' \"$GROQ_API_KEY\"; curl -sS https://api.groq.com/ -H \"Authorization: Bearer $GROQ_API_KEY\"",
+        );
+        String::from_utf8(c.output().unwrap().stdout).unwrap()
+    };
+    assert!(run().contains("GET /"), "it runs, without the key");
+    assert!(!w.net.took()[0].head.contains(GROQ));
+    let mut c = w.wyatt();
+    assert!(c.env("GROQ_API_KEY", GROQ).args(["keys", "allow", "GROQ_API_KEY"]).status().unwrap().success());
+    let shown = run();
+    assert!(shown.starts_with("gsk_") && !shown.contains(GROQ), "{shown}");
+    assert!(w.net.took()[0].head.contains(GROQ));
+}
+
+#[test]
+fn a_key_is_added_without_showing_it() {
+    let w = World::new("add");
+    let add = |name: &str, value: &str| {
+        let mut c = w.wyatt();
+        c.args(["add", name]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(value.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains(value.trim()), "{text}");
+        text
+    };
+    let text = add("GROQ_API_KEY", &format!("{GROQ}\n"));
+    assert!(text.contains("GROQ_API_KEY is in .env.") && text.contains("goes only to api.groq.com"), "{text}");
+    add("ACME_TOKEN", "a new one with spaces");
+    let env = fs::read_to_string(w.dir.join("proj/.env")).unwrap();
+    assert!(
+        env.contains(&format!("GROQ_API_KEY={GROQ}\n")) && env.contains("ACME_TOKEN='a new one with spaces'\nSESSION")
+    );
+    assert_eq!(env.matches("ACME_TOKEN").count(), 1);
 }
