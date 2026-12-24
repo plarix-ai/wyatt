@@ -766,7 +766,8 @@ impl Proxy {
 
     fn route<'a>(&self, host: &'a str, port: u16, tls: bool) -> Route<'a> {
         // Never over a line that others can read.
-        let own: Vec<&Secret> = self.belongs(host).filter(|s| tls && s.open && !s.signs).collect();
+        let (signs, own): (Vec<&Secret>, Vec<&Secret>) =
+            self.belongs(host).filter(|s| tls && s.open).partition(|s| s.signs);
         let out = |s: &&&Secret| (s.stand_in.clone(), s.real.clone());
         let pairs: Vec<(String, String)> = own.iter().map(|s| out(&s)).collect();
         let bodies: Vec<(String, String)> = own.iter().filter(|s| s.body).map(|s| out(&s)).collect();
@@ -780,7 +781,8 @@ impl Proxy {
             out: Swap::new(view(&pairs), false),
             in_body: Swap::new(view(&bodies), false),
             back: Swap::new([], true),
-            sent: pairs.into_iter().filter(|(_, real)| real.len() >= 8).collect(),
+            // AWS names the key id in its errors.
+            sent: pairs.into_iter().chain(signs.iter().map(|s| out(&s))).filter(|(_, real)| real.len() >= 8).collect(),
         }
     }
 
