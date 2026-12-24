@@ -269,7 +269,7 @@ impl Dlp {
     }
 }
 
-fn base64(data: &[u8], last_two: &[u8; 2]) -> String {
+pub(crate) fn base64(data: &[u8], last_two: &[u8; 2]) -> String {
     let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut out = String::new();
     for chunk in data.chunks(3) {

@@ -8,10 +8,15 @@ pub mod check;
 pub mod cond;
 pub mod dlp;
 pub mod engine;
+pub mod envfile;
 pub mod error;
+pub mod keys;
 pub mod labels;
 pub mod net;
 pub mod policy;
+pub mod sites;
+pub mod standin;
+pub mod swap;
 mod words;
 
 pub use engine::{Overlay, Verdict, overlay};
