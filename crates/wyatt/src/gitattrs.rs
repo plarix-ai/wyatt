@@ -9,9 +9,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use sha2::{Digest, Sha256};
 
 use crate::paths;
 
@@ -27,8 +29,10 @@ pub fn prepare(hide: &[PathBuf], protect: &mut Vec<PathBuf>) -> io::Result<Vec<(
         return Ok(Vec::new());
     }
     let here = std::env::current_dir()?;
-    // A link is not a repository: the command may have made it.
-    let is_repo = |a: &&Path| fs::symlink_metadata(a.join(".git")).is_ok_and(|m| m.is_dir());
+    // A link is not a repository: the command may have made it. Nor is an empty
+    // directory, which Codex puts where there is none.
+    let is_repo =
+        |a: &&Path| fs::symlink_metadata(a.join(".git")).is_ok_and(|m| m.is_dir()) && a.join(".git/HEAD").exists();
     let Some(top) = here.ancestors().find(is_repo) else { return Ok(Vec::new()) };
     let top = fs::canonicalize(top)?;
     let mut lines = String::new();
@@ -50,8 +54,18 @@ pub fn prepare(hide: &[PathBuf], protect: &mut Vec<PathBuf>) -> io::Result<Vec<(
         text.push('\n');
     }
     text.push_str(&lines);
-    let file = top.join(".git").join(NAME);
-    put(&top.join(".git"), &text)?;
+    let mut dir = top.join(".git");
+    match put(&dir, &text) {
+        // Codex keeps `.git` read-only.
+        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+            let id = hex::encode(&Sha256::digest(top.as_os_str().as_bytes())[..16]);
+            dir = std::env::temp_dir().join(format!("wyatt-git-{id}"));
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            put(&dir, &text)?;
+        }
+        done => done?,
+    }
+    let file = dir.join(NAME);
     protect.push(file.clone());
     let n = entries.len();
     Ok(vec![
