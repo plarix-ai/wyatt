@@ -1,5 +1,7 @@
 mod agents;
 mod audit;
+#[cfg(target_os = "linux")]
+mod aws;
 mod broker;
 #[cfg(target_os = "linux")]
 mod ca;

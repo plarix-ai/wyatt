@@ -98,8 +98,9 @@ pub enum Use {
     Stays,
     /// Hidden; opens this server, which does not speak HTTP.
     Login(Server),
-    /// Hidden; signs requests on this computer, so nothing can be swapped.
-    Signs,
+    /// Hidden; signs requests to these hosts on this computer, so nothing can be
+    /// swapped in them. Without hosts nobody knows what it signs.
+    Signs(Vec<String>),
     /// Hidden; nobody knows yet where it belongs.
     Unknown,
 }
@@ -248,6 +249,13 @@ const PASSWORD_WORDS: &[&str] = &["PASSWORD", "PASS", "PASSWD", "PWD", "PGPASSWO
 
 /// Stores that take signed requests in the manner of AWS.
 const SIGNED: &[&str] = &["AWS", "S3", "R2", "MINIO", "SPACES", "WASABI", "B2", "OSS", "COS"];
+/// Where those that are not Amazon's are.
+const STORES: &[(&str, &str)] = &[
+    ("R2", "*.r2.cloudflarestorage.com"),
+    ("SPACES", "*.digitaloceanspaces.com"),
+    ("WASABI", "*.wasabisys.com"),
+    ("B2", "*.backblazeb2.com"),
+];
 
 fn any(name: &str, words: &[&str]) -> bool {
     words.iter().any(|w| has_words(name, w))
@@ -486,7 +494,7 @@ impl Sorter<'_> {
             return if is_local(&server.host) { (Use::Here, Vec::new()) } else { (Use::Login(server), vec![hidden]) };
         }
         if value.contains("-----BEGIN ") && value.contains("PRIVATE KEY") {
-            return (Use::Signs, whole);
+            return (Use::Signs(Vec::new()), whole);
         }
         let known = self.is_known_secret(value);
         if !known {
@@ -533,13 +541,22 @@ impl Sorter<'_> {
     fn sort_secret(&self, n: &str, value: &str, password: bool) -> Use {
         let site = sites::find(n, value);
         let by_start = site.filter(|s| s.issued(value));
-        let own = any(n, OWN) || OWN_EXACT.contains(&n);
+        let signed = any(n, SIGNED);
+        // `AWS_SESSION_TOKEN` has nothing to do with sessions of the app.
+        let own = !signed && (any(n, OWN) || OWN_EXACT.contains(&n));
         if value.starts_with("whsec_") || (by_start.is_none() && own) {
             return Use::Stays;
         }
         let neighbour = self.neighbour(n);
-        if any(n, SIGNED) || value.starts_with("AKIA") || value.starts_with("ASIA") {
-            return if neighbour.is_some_and(|h| is_local(&h)) { Use::Here } else { Use::Signs };
+        if signed || value.starts_with("AKIA") || value.starts_with("ASIA") {
+            if neighbour.as_ref().is_some_and(|h| is_local(h)) {
+                return Use::Here;
+            }
+            let usual = STORES.iter().find(|(word, _)| has_words(n, word)).map_or("*.amazonaws.com", |(_, host)| host);
+            let mut hosts = vec![usual.to_string()];
+            // `bucket.host` is a way to name a bucket.
+            hosts.extend(neighbour.into_iter().flat_map(|h| [format!("*.{h}"), h]));
+            return Use::Signs(hosts);
         }
         if password && any(n, SERVERS) {
             return match neighbour {
@@ -581,6 +598,8 @@ pub fn sort(text: &str, file: &EnvFile, rules: &Rules, dlp: &Dlp) -> Vec<Key> {
                 used = match rule {
                     // The login a person opened, such as one of production.
                     Rule::Sites(hosts) if matches!(&used, Use::Login(s) if hosts.contains(&s.host)) => used,
+                    // A key that signs is never sent, wherever it may be used.
+                    Rule::Sites(hosts) if matches!(&used, Use::Signs(h) if !h.is_empty()) => Use::Signs(hosts.clone()),
                     Rule::Sites(hosts) => Use::Sites { service: None, hosts: hosts.clone(), body: true },
                     _ => Use::Stays,
                 };
@@ -722,9 +741,16 @@ mod tests {
         ] {
             assert_eq!(one(line).0, Use::Stays, "{line}");
         }
-        for line in ["AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "X=AKIAIOSFODNN7EXAMPLE"] {
-            assert_eq!(one(line).0, Use::Signs, "{line}");
+        for line in [
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "X=AKIAIOSFODNN7EXAMPLE",
+            "AWS_SESSION_TOKEN=FwoGZXIvYXdzEJr12345",
+        ] {
+            assert_eq!(one(line).0, Use::Signs(vec!["*.amazonaws.com".into()]), "{line}");
         }
+        let r2 = "R2_SECRET_ACCESS_KEY=abcdefgh12345678\nR2_ENDPOINT=https://files.example.com\n";
+        let hosts = ["*.r2.cloudflarestorage.com", "*.files.example.com", "files.example.com"].map(String::from);
+        assert_eq!(all(r2, &Rules::new())[0].1, Use::Signs(hosts.into()));
         let local = "MINIO_SECRET_KEY=minioadmin\nMINIO_ENDPOINT=localhost:9000\n";
         assert_eq!(all(local, &Rules::new())[0].1, Use::Here);
     }

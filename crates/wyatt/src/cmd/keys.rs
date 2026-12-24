@@ -68,7 +68,15 @@ fn fate(key: &Key, production: bool, ruled: bool) -> String {
         Use::Login(s) => {
             format!("hidden, so {} refuses the login. If the agent may have it: wyatt keys show {name}", s.host)
         }
-        Use::Signs => format!("hidden, so what it signs is refused. If the agent may have it: wyatt keys show {name}"),
+        Use::Signs(hosts) if production && !ruled && !hosts.is_empty() => {
+            format!("hidden and closed, as it is for production. To open: wyatt keys allow {name}")
+        }
+        Use::Signs(hosts) if !hosts.is_empty() => {
+            format!("hidden, Wyatt signs requests to {} with it", hosts_of(hosts))
+        }
+        Use::Signs(_) => {
+            format!("hidden, so what it signs is refused. If the agent may have it: wyatt keys show {name}")
+        }
         Use::Unknown => "hidden, Wyatt asks you once a program wants to send it".into(),
     }
 }
@@ -274,6 +282,7 @@ pub fn allow(name: &str, sites: &[String]) -> anyhow::Result<()> {
     let known = keys.iter().filter_map(|k| match &k.used {
         Use::Sites { hosts, .. } => Some(hosts.clone()),
         Use::Login(s) => Some(vec![s.host.clone()]),
+        Use::Signs(hosts) => Some(hosts.clone()),
         _ => None,
     });
     let mut hosts: Vec<String> = known.flatten().collect();

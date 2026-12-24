@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use wyatt_core::sites;
 use wyatt_core::swap::{self, Swap};
 
+use crate::aws;
 use crate::ca::{self, Signer};
 use crate::disguise::{Login, Secret, Wanted};
 use crate::files;
@@ -33,6 +34,9 @@ use crate::logins::{self, Around, Lenient};
 const HEAD_LIMIT: usize = 256 << 10;
 /// A form or a JSON body larger than this is sent as it is.
 const BODY_LIMIT: u64 = 1 << 20;
+/// A signed request without the hash of its body, such as one to DynamoDB,
+/// which takes 16 MB at most.
+const SIGNED_LIMIT: u64 = 17 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
 const NOTES: usize = 200;
 /// What the proxy says inside another sandbox that has no network.
@@ -338,6 +342,15 @@ fn read_body(
         }
     }
     Ok(Vec::new())
+}
+
+fn read_whole(from: &mut impl BufRead, body: Body, limit: u64) -> io::Result<Vec<u8>> {
+    let mut whole = Vec::new();
+    read_body(from, body, |piece| {
+        whole.extend_from_slice(piece);
+        if whole.len() as u64 > limit { Err(other("a body too large to look into")) } else { Ok(()) }
+    })?;
+    Ok(whole)
 }
 
 /// Sends a body on, with each piece changed by `stream`.
@@ -748,7 +761,7 @@ impl Proxy {
 
     fn route<'a>(&self, host: &'a str, port: u16, tls: bool) -> Route<'a> {
         // Never over a line that others can read.
-        let own: Vec<&Secret> = self.belongs(host).filter(|s| tls && s.open).collect();
+        let own: Vec<&Secret> = self.belongs(host).filter(|s| tls && s.open && !s.signs).collect();
         let out = |s: &&&Secret| (s.stand_in.clone(), s.real.clone());
         let pairs: Vec<(String, String)> = own.iter().map(|s| out(&s)).collect();
         let bodies: Vec<(String, String)> = own.iter().filter(|s| s.body).map(|s| out(&s)).collect();
@@ -818,6 +831,7 @@ impl Proxy {
                 client.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 client.get_mut().flush()?;
             }
+            let before = head.fields.clone();
             head.first = [method.as_bytes(), b" ", &route.out.all(path.as_bytes()), b" HTTP/1.1"].concat();
             for (_, value) in &mut head.fields {
                 *value = route.out.header(value);
@@ -840,7 +854,23 @@ impl Proxy {
                 head.add("Connection", "close");
             }
 
-            let whole = self.whole_body(client, &mut head, body, &route)?;
+            let whole = match aws::needs_body(&before).filter(|_| tls) {
+                None => self.whole_body(client, &mut head, body, &route)?,
+                Some(needed) => {
+                    let whole = if needed && body != Body::None {
+                        let whole = read_whole(client, body, SIGNED_LIMIT)?;
+                        head.remove(&["content-length", "transfer-encoding"]);
+                        head.add("Content-Length", &whole.len().to_string());
+                        Some(whole)
+                    } else {
+                        None
+                    };
+                    let keys: Vec<&Secret> = self.belongs(&host).filter(|s| s.signs && s.open).collect();
+                    // If the stand-in did not sign it, the service will refuse it.
+                    aws::resign(&method, &path, &before, &mut head.fields, whole.as_deref(), &keys);
+                    whole
+                }
+            };
             let mut server = match self.open(&route) {
                 Ok(s) => s,
                 Err(e) => return answer(client.get_mut(), "502 Bad Gateway", "", &format!("wyatt: {host}: {e}\n")),
@@ -876,12 +906,7 @@ impl Proxy {
         if !text || !small || route.in_body.is_empty() || head.all("content-encoding").next().is_some() {
             return Ok(None);
         }
-        let mut whole = Vec::new();
-        read_body(client, body, |piece| {
-            whole.extend_from_slice(piece);
-            if whole.len() as u64 > BODY_LIMIT { Err(other("a body too large to look into")) } else { Ok(()) }
-        })?;
-        let whole = route.in_body.all(&whole);
+        let whole = route.in_body.all(&read_whole(client, body, BODY_LIMIT)?);
         head.remove(&["content-length", "transfer-encoding"]);
         head.add("Content-Length", &whole.len().to_string());
         Ok(Some(whole))
