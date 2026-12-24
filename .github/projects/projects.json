@@ -22,7 +22,7 @@
   "set": {
    "DB_CONNECTION": "sqlite"
   },
-  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nmkdir -p public/build\n[ -f public/build/manifest.json ] || echo '{}' > public/build/manifest.json\n",
+  "setup": "composer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\ntouch database/database.sqlite\nnpm i -g bun@1.4.5\nbun install --frozen-lockfile\nbun run build\n",
   "test": "php artisan test",
   "commit": "6dae63673a659798a4ae629a454e9074a4c1d311"
  },
