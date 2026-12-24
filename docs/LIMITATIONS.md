@@ -12,6 +12,10 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Programs can write only in the project, temp and package caches.** An app that keeps its data in `~/.my-app` gets a read-only error there. Add the folder under `write` in [CONFIG.md](CONFIG.md).
 
+**The agent cannot use Docker.** A container runs outside the sandbox and can mount any folder, so the sockets of Docker, Podman and containerd are closed to shell commands. Start your containers in your own terminal. The app can still reach them on `localhost`.
+
+**Chrome needs `--no-sandbox`.** Chrome's own sandbox does not start inside another one. Playwright passes the flag by itself, Puppeteer does not.
+
 **Not against harm that needs no secret.** The agent can delete or rewrite files in the project. Commit and push often.
 
 **Only secrets it can recognise.** Secret files are found by name, by place and by looking for keys in the project. A password in an ordinary file, a copy of a secret or an old commit in git history can be read. Add your own paths under `hide` in [CONFIG.md](CONFIG.md).

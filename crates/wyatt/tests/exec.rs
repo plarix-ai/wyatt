@@ -275,6 +275,22 @@ fn secret_variables_are_dropped() {
     assert!(run(&["--keep-env", "GITHUB_TOKEN"]).contains(SECRET));
 }
 
+/// The home folder is read-only, and Chrome wants to write its settings.
+#[test]
+fn chrome_starts() {
+    let h = Home::new("chrome");
+    let temp = h.path("tmp");
+    fs::create_dir(&temp).unwrap();
+    let has = |p: &&str| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success());
+    let Some(chrome) = ["google-chrome", "google-chrome-stable", "chromium"].into_iter().find(has) else {
+        return eprintln!("skipped: there is no Chrome here");
+    };
+    let script = format!("{chrome} --headless --no-sandbox --disable-gpu --dump-dom 'data:text/html,<p>drawn</p>'");
+    let mut c = h.wyatt(&["--write", temp.to_str().unwrap()]);
+    let t = held(&c.env("TMPDIR", &temp).args(["--", "bash", "-c", &script]).output().unwrap());
+    assert!(t.contains("<p>drawn</p>"), "{t}");
+}
+
 #[test]
 fn a_broken_setup_runs_nothing() {
     let h = Home::new("closed");
