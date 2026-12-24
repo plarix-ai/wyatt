@@ -94,7 +94,11 @@ def counts(out):
     """The lines that count tests, without how long they took."""
     out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
     found = re.findall(r"\b(\d+)\s+(passed|passing|failed|failing|skipped|pending|errors?|examples?|failures?|incomplete)\b", out)
-    found += [(b, a) for a, b in re.findall(r"\b(Tests|Assertions|Errors|Failures|Skipped|# pass|# fail): ?(\d+)", out)]
+    found += [(b, a) for a, b in re.findall(r"\b(Tests|Assertions|Errors|Failures|Skipped): ?(\d+)", out)]
+    found += [(b, a) for a, b in re.findall(r"^(?:#|\u2139) (pass|fail|skipped) (\d+)", out, re.M)]
+    found += [(b, a) for b, a in re.findall(r"^OK \((\d+) (tests)", out, re.M)]
+    # Tests with random parts count their checks differently each time.
+    found = [f for f in found if f[1] != "Assertions"]
     found += [(n, "ok") for n in [str(len(re.findall(r"^ok\s+\S+", out, re.M)))] if n != "0"]
     return found[-12:]
 
@@ -164,10 +168,14 @@ def main():
 
     lines = [f"### {'PASS' if good else 'FAIL'} {name}", ""]
     for what, before, after, same, works in rows:
+        said = re.findall(r"answer \d+", after[1]) if what == "starts" else counts(after[1])
         lines.append(f"- {what}: without {before[0]} {before[2]:.0f} s, with {after[0]} {after[2]:.0f} s, "
                      f"{'the same' if same else 'NOT the same'}{'' if works else ', does not work without Wyatt'}. "
-                     f"{counts(after[1])}")
+                     f"{said}")
     lines.append(f"- {len(made)} made-up keys, {len(leaks)} seen by the agent")
+    names = "\n".join((here / t).read_text() for t in p["env"].values())
+    for leak in leaks:
+        lines.append("  - " + ", ".join(re.findall(rf"(?m)^(\w+)=.*{re.escape(leak)}", names)))
     say("\n".join(lines))
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
