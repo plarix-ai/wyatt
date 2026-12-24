@@ -484,7 +484,9 @@ fn a_signed_request_is_signed_with_the_real_key() {
         (":dynamodb https://dynamodb.eu-west-1.amazonaws.com/ -d '{\"a\":1}'", "dynamodb.eu-west-1.amazonaws.com"),
         (":sts https://evil.example/", "evil.example"),
     ] {
-        w.seen(&format!("{sign}{rest}"));
+        // The answer repeats the request, as errors of AWS do in part.
+        let shown = w.seen(&format!("{sign}{rest}").replace("-o /dev/null", ""));
+        assert!(!shown.contains(id) && !shown.contains(secret), "{shown}");
         let r = w.net.took().remove(0);
         assert_eq!(r.host, host);
         assert!(!r.head.contains(secret));
