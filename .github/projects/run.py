@@ -103,6 +103,12 @@ def counts(out):
     return found[-12:]
 
 
+def failures(out):
+    """The names of the tests that failed, for a log that is cut."""
+    out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
+    return "\n".join(re.findall(r"(?m)^\s*(?:not ok|\u2716|\u00d7|--- FAIL|FAILED|FAIL|ERROR).*", out)[:60])
+
+
 def started(command, url):
     """Starts the app, asks it once and stops it, all in one command."""
     return (
@@ -165,7 +171,7 @@ def main():
         good = good and same and works
         show = {"without": before, "with": after}
         for label, (code, out, took) in show.items():
-            say(f"::group::{what} {label} Wyatt: {code}, {took:.0f} s, {counts(out)}\n{out[-20000:]}\n::endgroup::")
+            say(f"::group::{what} {label} Wyatt: {code}, {took:.0f} s, {counts(out)}\n{failures(out)}\n{out[-20000:]}\n::endgroup::")
         rows.append((what, before, after, same, works))
     # Some need a line in the settings. The project still counts as failed: it
     # did not work without it.

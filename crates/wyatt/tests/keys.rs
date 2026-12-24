@@ -409,6 +409,18 @@ fn a_private_key_is_replaced_by_a_valid_one() {
     assert!(real.lines().filter(|l| l.len() == 64).all(|l| !got.contains(l)), "{got}");
 }
 
+/// An app checks that the key it writes with is one of those it reads with.
+#[test]
+fn a_key_and_the_list_that_holds_it_stay_in_step() {
+    let w = World::new("list");
+    let (now, old) = ("pwFoiPyybQMqNmYVN0gUnpbfpGQV2sDv9vp0ZAxi", "zR4tK8wLq2XnB7vCj5HsYd1GfP9mTe3UaW6oEi0N");
+    w.write("proj/.env", &format!("ENCRYPTION_KEY={now}\nDECRYPTION_KEYS=abc:{now},old:{old}\n"));
+    let got = w.seen("cat .env");
+    let made = w.stand_in("ENCRYPTION_KEY");
+    assert!(got.contains(&format!("DECRYPTION_KEYS=abc:{made},old:")), "{got}");
+    assert!(!got.contains(now) && !got.contains(old), "{got}");
+}
+
 #[test]
 fn a_person_lists_and_decides() {
     let w = World::new("command");
