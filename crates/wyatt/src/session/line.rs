@@ -2,6 +2,7 @@
 //! command gets into it and what happens to its output.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -479,7 +480,12 @@ pub fn clean_run(
         command.splice(2..2, ["--scratch".into(), scratch.dir.clone().into()]);
     }
     let found = Mutex::new(Findings::new());
+    let stopped = Cell::new(false);
     let clean = |line: &str| {
+        // Python, the shell, Go and Node say it in one of these ways.
+        if line.contains("ead-only file system") || line.contains("EROFS") {
+            stopped.set(true);
+        }
         let scrubbed = scrub.text(line);
         let redacted = redactor.redact_str(&scrubbed, &mut found.lock().unwrap_or_else(PoisonError::into_inner));
         let redacted = match (redacted, &scrubbed) {
@@ -496,6 +502,14 @@ pub fn clean_run(
         let found = std::mem::take(&mut *found.lock().unwrap_or_else(PoisonError::into_inner));
         if let Err(e) = keep_record(&state, state_dir, session, &found) {
             eprintln!("wyatt: {e:#}");
+        }
+        if stopped.take() {
+            let file = paths::config_dir().join("config.yaml");
+            eprintln!(
+                "wyatt: this command can write only in the project, the temp folder and package caches. If it needs \
+                 another folder, the user creates it and adds it under `write:` in {}. Do not do that yourself.",
+                file.display()
+            );
         }
     };
     let mut c = Command::new(&command[0]);

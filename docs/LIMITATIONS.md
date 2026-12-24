@@ -10,7 +10,7 @@ What Wyatt does not do, or does only in part. Each item says what to do about it
 
 **Secrets, not source code.** Ordinary files stay readable, and a session that has not touched a secret keeps the network. A manipulated agent can send your code out. If the code itself is secret, do not give the agent a network.
 
-**Programs can write only in the project, temp and package caches.** An app that keeps its data in `~/.my-app` gets a read-only error there. Add the folder under `write` in [CONFIG.md](CONFIG.md).
+**Programs can write only in the project, temp and package caches.** An app that keeps its data in `~/.my-app` gets a read-only error there, and the output says what to do: create the folder and add it under `write` in [CONFIG.md](CONFIG.md).
 
 **The agent cannot use Docker.** A container runs outside the sandbox and can mount any folder, so the sockets of Docker, Podman and containerd are closed to shell commands. Start your containers in your own terminal. The app can still reach them on `localhost`.
 
