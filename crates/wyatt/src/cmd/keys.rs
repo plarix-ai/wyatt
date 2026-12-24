@@ -59,6 +59,9 @@ fn fate(key: &Key, production: bool, ruled: bool) -> String {
         Use::Sites { hosts, .. } => format!("hidden, goes only to {}", hosts_of(hosts)),
         Use::Stays if ruled => "hidden, goes nowhere, as you said".into(),
         Use::Stays => "hidden, the app uses a made-up one on this computer".into(),
+        Use::Login(s) if s.host.is_empty() => {
+            format!("hidden, no server is named for it. If it is on this computer: wyatt keys show {name}")
+        }
         Use::Login(s) if production && !ruled => {
             format!("hidden and closed, as it is for production. To open: wyatt keys allow {name} {}", s.host)
         }
@@ -281,7 +284,7 @@ pub fn allow(name: &str, sites: &[String]) -> anyhow::Result<()> {
     // Sites it goes to already stay.
     let known = keys.iter().filter_map(|k| match &k.used {
         Use::Sites { hosts, .. } => Some(hosts.clone()),
-        Use::Login(s) => Some(vec![s.host.clone()]),
+        Use::Login(s) => (!s.host.is_empty()).then(|| vec![s.host.clone()]),
         Use::Signs(hosts) => Some(hosts.clone()),
         _ => None,
     });

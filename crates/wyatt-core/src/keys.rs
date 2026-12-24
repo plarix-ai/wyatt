@@ -215,9 +215,17 @@ const OWN: &[&str] = &[
     "AUTH_PASSWORD",
     "DEFAULT_PASSWORD",
     "INTERACTION",
-    "MASTER_KEY",
 ];
-const OWN_EXACT: &[&str] = &["SECRET", "SECRET_KEY", "DJANGO_SECRET_KEY", "FLASK_SECRET_KEY", "KEY", "PASSWORD"];
+const OWN_EXACT: &[&str] = &[
+    "SECRET",
+    "SECRET_KEY",
+    "MASTER_KEY",
+    "RAILS_MASTER_KEY",
+    "DJANGO_SECRET_KEY",
+    "FLASK_SECRET_KEY",
+    "KEY",
+    "PASSWORD",
+];
 
 const SERVERS: &[&str] = &[
     "DB",
@@ -245,6 +253,7 @@ const SERVERS: &[&str] = &[
     "SFTP",
     "IMAP",
 ];
+const MAIL: &[&str] = &["SMTP", "MAIL", "EMAIL", "FTP", "SFTP", "IMAP"];
 const PASSWORD_WORDS: &[&str] = &["PASSWORD", "PASS", "PASSWD", "PWD", "PGPASSWORD"];
 
 /// Stores that take signed requests in the manner of AWS.
@@ -409,10 +418,25 @@ fn upper(name: &str) -> String {
 
 impl Sorter<'_> {
     /// The host of the variable next to this one that names an address:
-    /// `ACME_URL` for `ACME_TOKEN`. The one that shares most words wins.
+    /// `ACME_URL` for `ACME_TOKEN`, but not for `ACME_FIGMA_SECRET`, which is
+    /// about something else. The one that shares most words wins.
     fn neighbour(&self, name: &str) -> Option<String> {
         const ENDS: &[&str] =
             &["URL", "URI", "HOST", "HOSTNAME", "ENDPOINT", "DOMAIN", "BASE", "SERVER", "ADDR", "ADDRESS", "ISSUER"];
+        // Where a browser is sent back to, not where the key is sent,
+        // or where the program itself listens.
+        const BACK: &[&str] = &[
+            "REDIRECT", "CALLBACK", "RETURN", "WEBHOOK", "SUCCESS", "CANCEL", "LOGOUT", "SITE", "BIND", "LISTEN",
+            "ALLOWED", "TRUSTED",
+        ];
+        // What a name says about a key, apart from whose it is.
+        const KIND: &[&str] = &[
+            "ACCESS", "ACCOUNT", "ADMIN", "ANON", "API", "APP", "AUTH", "BEARER", "CLIENT", "DEFAULT", "ID", "KEY",
+            "MASTER", "PASS", "PASSWD", "PASSWORD", "PAT", "PRIVATE", "PROJECT", "PWD", "READ", "ROLE", "ROOT",
+            "SECRET", "SERVICE", "TOKEN", "USER", "WRITE",
+        ];
+        const WAY: &[&str] =
+            &["CONNECTION", "GRAPHQL", "HTTP", "HTTPS", "INTERNAL", "LOCAL", "REMOTE", "REST", "S3", "V1"];
         let words: Vec<&str> = name.split('_').collect();
         if matches!(words[0], "APP" | "SITE" | "SECRET" | "PASSWORD" | "TOKEN") {
             return None;
@@ -422,20 +446,43 @@ impl Sorter<'_> {
             let other = upper(&e.name);
             let value = &self.text[e.value.clone()];
             let end = other.rsplit('_').next().unwrap_or("");
-            if other == name || !ENDS.contains(&end) || value.is_empty() || value.contains(char::is_whitespace) {
+            if other == name
+                || !ENDS.contains(&end)
+                || any(&other, BACK)
+                || value.is_empty()
+                || value.contains(char::is_whitespace)
+            {
                 continue;
             }
             let shared = other.split('_').zip(&words).take_while(|(a, b)| a == *b).count();
+            let about = |w: &&str| KIND.contains(w) || ENDS.contains(w) || WAY.contains(w);
+            if !words[shared..].iter().all(|w| KIND.contains(w)) || !other.split('_').skip(shared).all(|w| about(&w)) {
+                continue;
+            }
             let host = match url(value) {
                 Some(u) => u.host,
                 None if value.contains(['/', '@', '$']) => continue,
                 None => value.split(':').next().unwrap_or("").to_ascii_lowercase(),
             };
+            // `AWS_USE_PATH_STYLE_ENDPOINT=false` names no address.
+            if matches!(host.as_str(), "true" | "false" | "null" | "none" | "yes" | "no" | "on" | "off")
+                || host.bytes().all(|b| b.is_ascii_digit())
+            {
+                continue;
+            }
             if shared > 0 && !host.is_empty() && best.as_ref().is_none_or(|(n, _)| shared > *n) {
                 best = Some((shared, host));
             }
         }
         best.map(|(_, host)| host)
+    }
+
+    /// Whether an address in the file uses this password on this computer.
+    fn opens_here(&self, password: &str) -> bool {
+        self.file.entries.iter().filter(|e| !e.comment).any(|e| {
+            let value = &self.text[e.value.clone()];
+            url(value).is_some_and(|u| is_local(&u.host) && u.password.is_some_and(|p| &value[p] == password))
+        })
     }
 
     /// The server a password alone belongs to, by the variables around it.
@@ -560,8 +607,12 @@ impl Sorter<'_> {
         }
         if password && any(n, SERVERS) {
             return match neighbour {
-                Some(host) if !is_local(&host) => Use::Login(self.server(n, host)),
-                _ => Use::Here,
+                Some(host) if is_local(&host) => Use::Here,
+                Some(host) => Use::Login(self.server(n, host)),
+                // Without a host, databases are looked for on this computer,
+                // but a long random password is seldom for that one.
+                None if !any(n, MAIL) && (!is_token(value) || self.opens_here(value)) => Use::Here,
+                None => Use::Login(Server::new(String::new(), None, Speaks::Other, false)),
             };
         }
         if let Some(s) = by_start.or(site) {
@@ -694,6 +745,34 @@ mod tests {
         assert_eq!(used("SUPABASE_SERVICE_ROLE_KEY"), to("xyz.supabase.co"));
         assert_eq!(used("QDRANT_API_KEY"), Use::Here);
         assert_eq!(used("OTHER_TOKEN"), Use::Unknown);
+    }
+
+    /// Found in the example files of real projects, where these were shown.
+    #[test]
+    fn what_is_only_near_an_address_of_this_computer_stays_hidden() {
+        let near = "AUTH_API_HOST=localhost\nAUTH_SITE_URL=http://localhost:3000\n\
+                    AUTH_FIGMA_REDIRECT_URI=http://localhost:9999/callback\nAUTH_URL=http://localhost:1\n\
+                    ACME_DATABASE_URL=postgres://u@localhost/x\nACME_PUBLIC_HOST=localhost\nACME_BIND_HOST=0.0.0.0\n";
+        for line in [
+            "AUTH_FIGMA_SECRET=aB3dE6gH9jK2mN5pQ8sT",
+            "AUTH_SMS_API_KEY=aB3dE6gH9jK2mN5pQ8sT",
+            "ACME_TOKEN=aB3dE6gH9jK2mN5pQ8sT",
+        ] {
+            assert!(one(&format!("{line}\n{near}")).0.is_hidden(), "{line}");
+        }
+        let laravel = "AWS_SECRET_ACCESS_KEY=aB3dE6gH9jK2mN5pQ8sT\nAWS_USE_PATH_STYLE_ENDPOINT=false";
+        assert!(one(laravel).0.is_hidden());
+        for line in ["SMTP_PASS=hunter22", "MAIL_PASSWORD=aB3dE6gH9jK2mN5pQ8sT", "DB_PASSWORD=aB3dE6gH9jK2mN5pQ8sT"] {
+            assert!(matches!(one(line).0, Use::Login(s) if s.host.is_empty()), "{line}");
+        }
+        for text in [
+            "DB_PASSWORD=devpass",
+            "MAIL_PASSWORD=aB3dE6gH9jK2mN5pQ8sT\nMAIL_HOST=127.0.0.1",
+            "MEILI_MASTER_KEY=aB3dE6gH9jK2mN5pQ8sT\nMEILI_HOST=http://localhost:7700",
+            "POSTGRES_PASSWORD=aB3dE6gH9jK2mN5pQ8sT\nDATABASE_URL=postgres://u:aB3dE6gH9jK2mN5pQ8sT@localhost/x",
+        ] {
+            assert_eq!(all(text, &Rules::new())[0].1, Use::Here, "{text}");
+        }
     }
 
     #[test]
