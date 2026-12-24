@@ -93,14 +93,10 @@
   "name": "solidtime-io/solidtime",
   "php": "8.3",
   "env": {
-   ".env.example": ".env"
+   ".env.ci": ".env"
   },
-  "setup": "docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=root -e POSTGRES_USER=root -e POSTGRES_DB=laravel postgres:16\nsleep 6\ncomposer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\nnpm ci --no-audit --no-fund\nnpm run build\n",
+  "setup": "docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=root -e POSTGRES_USER=root -e POSTGRES_DB=laravel postgres:16\nsleep 6\ndocker run -d -p 3000:3000 gotenberg/gotenberg:8\ncomposer install --no-interaction --no-progress --prefer-dist\nphp artisan key:generate --force\nphp artisan passport:keys\nnpm ci --no-audit --no-fund\nnpm run build\n",
   "test": "php artisan test --testsuite=Unit",
-  "set": {
-   "DB_HOST": "127.0.0.1",
-   "DB_TEST_HOST": "127.0.0.1"
-  },
   "commit": "b4ee40a3c727c8a2da05e9f06ead62c4ac3aeeba"
  },
  {
