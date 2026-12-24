@@ -607,7 +607,9 @@ fn a_spec_is_used_once_and_long_lists_stay_off_the_command_line() {
     }
     let line = w.rewrite("s", "true");
     assert!(line.len() < 2000, "{} bytes", line.len());
-    assert!(w.shell(&line).status.success());
+    // Fewer open files than there are env files, as many systems have it.
+    let ran = w.shell(&format!("ulimit -Sn 1024; {line}"));
+    assert!(ran.status.success(), "{}", text(&ran));
     assert_eq!(fs::read_dir(w.path("state/spec")).unwrap().count(), 0);
     let again = w.shell(&line);
     assert_eq!(again.status.code(), Some(125), "{}", text(&again));

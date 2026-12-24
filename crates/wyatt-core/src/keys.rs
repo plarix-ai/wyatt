@@ -540,7 +540,9 @@ impl Sorter<'_> {
         if let Some((hidden, server)) = pairs(value) {
             return if is_local(&server.host) { (Use::Here, Vec::new()) } else { (Use::Login(server), vec![hidden]) };
         }
-        if value.contains("-----BEGIN ") && value.contains("PRIVATE KEY") {
+        // `MII` is how a key starts that is written without its frame.
+        let bare = n.ends_with("PRIVATE_KEY") && value.starts_with("MII") && value.len() > 200;
+        if bare || (value.contains("-----BEGIN ") && value.contains("PRIVATE KEY")) {
             return (Use::Signs(Vec::new()), whole);
         }
         let known = self.is_known_secret(value);
@@ -745,6 +747,12 @@ mod tests {
         assert_eq!(used("SUPABASE_SERVICE_ROLE_KEY"), to("xyz.supabase.co"));
         assert_eq!(used("QDRANT_API_KEY"), Use::Here);
         assert_eq!(used("OTHER_TOKEN"), Use::Unknown);
+    }
+
+    #[test]
+    fn a_private_key_without_its_frame_signs_too() {
+        let line = format!("SAML_PRIVATE_KEY=MII{}", "aB3dE6gH9jK2mN5pQ8sT".repeat(20));
+        assert_eq!(one(&line).0, Use::Signs(Vec::new()));
     }
 
     /// Found in the example files of real projects, where these were shown.
