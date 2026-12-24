@@ -370,7 +370,9 @@ fn programs_need_no_settings() {
             "ruby -rnet/http -e 'Net::HTTP.get(URI(\"https://api.stripe.com/rb\"),{\"Authorization\"=>\"Bearer \"+ENV[\"STRIPE_SECRET_KEY\"]})'",
         ),
     ] {
-        if !has(program) {
+        // Node knows proxy variables since 22.21 and 24.
+        let knows = "[ \"$(printf '%s\\n' v22.21 $(node -v) | sort -V | head -1)\" = v22.21 ]";
+        if !has(program) || program == "node" && !w.run(knows).status.success() {
             continue;
         }
         let shown = w.seen(script);
