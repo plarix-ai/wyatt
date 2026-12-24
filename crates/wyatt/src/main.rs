@@ -1,12 +1,20 @@
 mod agents;
 mod audit;
 mod broker;
+#[cfg(target_os = "linux")]
+mod ca;
 mod clock;
 mod cmd;
 mod config;
+// Env files are shown with stand-ins on Linux only; elsewhere they stay hidden.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod disguise;
+mod files;
 mod gitattrs;
 mod guard;
 mod paths;
+#[cfg(target_os = "linux")]
+mod proxy;
 mod sandbox;
 mod secrets;
 mod session;
@@ -206,6 +214,9 @@ enum HookCmd {
     Codex,
     /// Answer one event of any agent, in Wyatt's own JSON (docs/ADAPTERS.md).
     Json,
+    /// Hold the real keys for one sandboxed command, outside its sandbox.
+    #[cfg(target_os = "linux")]
+    Proxy,
     /// Run a sandboxed command and clean what it prints.
     Clean {
         #[arg(long)]
@@ -346,10 +357,12 @@ fn main() -> ExitCode {
             let state = state.unwrap_or_else(paths::state_dir);
             let loaded = match spec {
                 Some(id) => spec::take(&state, &id).map_err(anyhow::Error::from),
-                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(()) })
+                None => (if !expose_secrets { cmd::exec::hide_secrets(&mut hide, &show) } else { Ok(Vec::new()) })
                     .map_err(anyhow::Error::from)
-                    .and_then(|()| {
-                        let mut spec = sandbox::Spec { hide, protect, write, net: !no_net, scratch: None, keep: false };
+                    .and_then(|env_files| {
+                        let net = !no_net;
+                        let mut spec =
+                            sandbox::Spec { hide, protect, write, net, env_files, ..sandbox::Spec::default() };
                         cmd::exec::honour_ignore_files(&mut spec)?;
                         Ok((spec, keep_env))
                     }),
@@ -368,6 +381,8 @@ fn main() -> ExitCode {
         Cmd::Hook { cmd: HookCmd::ClaudeCode } => Ok(ExitCode::from(cmd::hook::claude_code())),
         Cmd::Hook { cmd: HookCmd::Codex } => Ok(ExitCode::from(cmd::adapter::codex_hook())),
         Cmd::Hook { cmd: HookCmd::Json } => Ok(ExitCode::from(cmd::adapter::json_hook())),
+        #[cfg(target_os = "linux")]
+        Cmd::Hook { cmd: HookCmd::Proxy } => ok(proxy::run()),
         Cmd::Hook { cmd: HookCmd::Clean { state, project, session, throw_away, env_file, command } } => {
             session::clean_run(&state, &project, &session, throw_away, &env_file, &command).map(ExitCode::from)
         }

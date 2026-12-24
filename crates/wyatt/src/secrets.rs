@@ -213,7 +213,7 @@ fn moved(home: &Path) -> Vec<(PathBuf, &'static str)> {
     out
 }
 
-fn is_env_name(name: &str) -> bool {
+pub fn is_env_name(name: &str) -> bool {
     let env = name == ".env" || name == ".envrc" || name == ".dev.vars";
     let env = env || name.starts_with(".env.") || name.ends_with(".env");
     env && ![".example", ".sample", ".template", ".dist"].iter().any(|s| name.ends_with(s))

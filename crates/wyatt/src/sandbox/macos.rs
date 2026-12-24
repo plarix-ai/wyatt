@@ -164,8 +164,8 @@ fn empty_dir(dir: &Path) -> io::Result<PathBuf> {
 
 /// Returns `command` wrapped in `sandbox-exec`. The profile is tried first, so
 /// that a profile the kernel refuses is a setup failure and not the command's.
-pub fn confine(spec: &Spec, state: &Path, command: &[OsString]) -> io::Result<Command> {
-    let p = profile(spec, state)?;
+pub fn confine(spec: Spec, state: &Path, command: &[OsString]) -> io::Result<Command> {
+    let p = profile(&spec, state)?;
     let sandbox = || {
         let mut c = Command::new(SANDBOX_EXEC);
         c.arg("-p").arg(&p.text);

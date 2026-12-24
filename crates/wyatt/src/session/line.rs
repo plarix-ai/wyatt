@@ -23,7 +23,7 @@ use crate::audit::Audit;
 use crate::config::{self, Config, IGNORE_FILES};
 use crate::guard::Run;
 use crate::state::{self, PRIVATE, SECRET, State};
-use crate::{agents, paths, sandbox, spec};
+use crate::{agents, disguise, paths, sandbox, spec};
 
 impl Turn {
     /// Where a sandboxed command may write.
@@ -105,6 +105,14 @@ impl Turn {
         Ok(outermost(out))
     }
 
+    /// The hidden env files a command sees with stand-ins: those of the project
+    /// that nobody has asked to hide completely.
+    pub(super) fn shown(&self, hide: &[PathBuf], config: &Config) -> Vec<PathBuf> {
+        let closed = |p: &Path| config.is_hidden(p) || config.is_private(p);
+        let of_project = hide.iter().filter(|p| p.starts_with(&self.project) && !closed(p));
+        of_project.filter(|p| disguise::can_show(p)).cloned().collect()
+    }
+
     /// The shell line that runs the command inside `wyatt exec`, and the id of
     /// its spec if it gets the network.
     pub(super) fn wrap(
@@ -143,12 +151,28 @@ impl Turn {
             read_only.push(self.project.join(".git"));
         }
 
+        let mut shown = Vec::new();
+        if *run == Run::Sandbox && cfg!(target_os = "linux") {
+            shown = self.shown(&hide, config);
+            hide.retain(|p| !shown.contains(p));
+            disguise::remember(&self.state_dir, &self.config_dir, &self.project, &shown).context("env files")?;
+        }
+
         let existing = |list: Vec<PathBuf>| list.into_iter().filter(|p| p.exists()).collect::<Vec<_>>();
         read_only.extend(self.protected(&writable)?);
         let protect = existing(read_only.clone());
         let keep = matches!(run, Run::Private(_));
         let roots = writable.clone();
-        let sandbox = sandbox::Spec { hide: existing(hide), protect, write: writable, net, scratch: None, keep };
+        let sandbox = sandbox::Spec {
+            hide: existing(hide),
+            protect,
+            write: writable,
+            net,
+            keep,
+            env_files: shown,
+            project: self.project.clone(),
+            ..sandbox::Spec::default()
+        };
         let id = spec::save(&self.state_dir, &sandbox, &keep_env).context("writing the sandbox spec")?;
         let mut args: Vec<OsString> = vec![exe.clone().into(), "exec".into(), "--state".into()];
         args.extend([self.state_dir.clone().into(), "--spec".into(), id.clone().into()]);
@@ -440,7 +464,8 @@ pub fn clean_run(
 ) -> anyhow::Result<u8> {
     let plain = dlp()?;
     let values = env_values(env_files, &plain)?;
-    let redactor = plain.with_values(values);
+    let redactor = plain.with_values(values).with_safe(disguise::made(state_dir, project).stand_ins);
+    let scrub = disguise::scrubber(state_dir, &paths::config_dir(), project)?;
     let state = State::open(state_dir).with_context(|| format!("opening {}", state_dir.display()))?;
     let known = masker(&state, project)?.map(Mutex::new);
     let mut command = command.to_vec();
@@ -454,7 +479,12 @@ pub fn clean_run(
     }
     let found = Mutex::new(Findings::new());
     let clean = |line: &str| {
-        let redacted = redactor.redact_str(line, &mut found.lock().unwrap_or_else(PoisonError::into_inner));
+        let scrubbed = scrub.text(line);
+        let redacted = redactor.redact_str(&scrubbed, &mut found.lock().unwrap_or_else(PoisonError::into_inner));
+        let redacted = match (redacted, &scrubbed) {
+            (Cow::Borrowed(_), Cow::Owned(s)) => Cow::Owned(s.clone()),
+            (redacted, _) => redacted,
+        };
         let masked = known.as_ref().and_then(|k| mask(k, &state, project, &redacted));
         masked.or(match redacted {
             Cow::Borrowed(_) => None,

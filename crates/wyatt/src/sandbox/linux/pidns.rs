@@ -77,7 +77,10 @@ fn end_like(status: libc::c_int) -> ! {
 /// command, which the caller must already have put in a new PID namespace.
 /// Without a scratch directory background processes live on after the command.
 /// With `keep` the scratch directory is left full.
-pub fn enter(scratch: Option<File>, keep: bool) -> io::Result<()> {
+///
+/// PID 1 holds `life` for as long as anything runs in the namespace. Whatever
+/// serves the command from outside can wait for its end.
+pub fn enter(scratch: Option<File>, keep: bool, life: Option<OwnedFd>) -> io::Result<()> {
     let mut ends: [RawFd; 2] = [0; 2];
     // SAFETY: pipe2 fills the two descriptors, which we then own.
     let (read, write) = unsafe {
@@ -87,10 +90,10 @@ pub fn enter(scratch: Option<File>, keep: bool) -> io::Result<()> {
     match fork()? {
         0 => {
             drop(read);
-            init(write, scratch.is_none())
+            init(write, scratch.is_none(), life)
         }
         pid => {
-            drop(write);
+            drop((write, life));
             report(pid, read, scratch, keep)
         }
     }
@@ -117,7 +120,7 @@ fn report(init: libc::pid_t, mut read: File, scratch: Option<File>, keep: bool) 
 }
 
 /// PID 1. Returns only in its child.
-fn init(write: File, linger: bool) -> io::Result<()> {
+fn init(write: File, linger: bool, life: Option<OwnedFd>) -> io::Result<()> {
     // SAFETY: plain calls; `poll` gets one valid entry.
     unsafe {
         // Whoever kills the caller kills the command with it.
@@ -138,18 +141,18 @@ fn init(write: File, linger: bool) -> io::Result<()> {
             cvt(unsafe { libc::setpgid(0, 0) }.into()).map_err(ctx("setpgid"))?;
             Ok(())
         }
-        child => reap(child, write, linger),
+        child => reap(child, write, linger, life),
     }
 }
 
-fn reap(command: libc::pid_t, write: File, linger: bool) -> ! {
+fn reap(command: libc::pid_t, write: File, linger: bool, life: Option<OwnedFd>) -> ! {
     forward_signals(-1);
     let mut write = Some(write);
     while let Ok((pid, status)) = wait(-1) {
         if pid == command
             && let Some(mut w) = write.take()
         {
-            detach(w.as_raw_fd());
+            detach(w.as_raw_fd(), life.as_ref().map(AsRawFd::as_raw_fd));
             let _ = w.write_all(&status.to_ne_bytes());
             if !linger {
                 break;
@@ -162,7 +165,7 @@ fn reap(command: libc::pid_t, write: File, linger: bool) -> ! {
 
 /// Lets go of everything the caller of `wyatt exec` waits on, so it can
 /// finish while background processes keep running.
-fn detach(keep: RawFd) {
+fn detach(result: RawFd, life: Option<RawFd>) {
     let null = OpenOptions::new().read(true).write(true).open("/dev/null");
     // SAFETY: plain descriptor calls; nothing else in this process uses them.
     unsafe {
@@ -173,9 +176,16 @@ fn detach(keep: RawFd) {
                 Err(_) => libc::close(fd),
             };
         }
-        let keep = keep as libc::c_uint;
         drop(null);
-        libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, keep - 1, 0);
-        libc::syscall(libc::SYS_close_range, keep + 1, libc::c_uint::MAX, 0);
+        let mut keep: Vec<RawFd> = life.into_iter().chain([result]).collect();
+        keep.sort_unstable();
+        let mut from = 3;
+        for fd in keep {
+            if fd > from {
+                libc::syscall(libc::SYS_close_range, from as libc::c_uint, fd as libc::c_uint - 1, 0);
+            }
+            from = fd + 1;
+        }
+        libc::syscall(libc::SYS_close_range, from as libc::c_uint, libc::c_uint::MAX, 0);
     }
 }
