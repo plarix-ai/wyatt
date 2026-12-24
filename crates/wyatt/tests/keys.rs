@@ -374,7 +374,7 @@ fn programs_need_no_settings() {
                 r, _ := http.NewRequest(\"GET\", \"https://api.stripe.com/go\", nil)
                 r.Header.Set(\"Authorization\", \"Bearer \" + os.Getenv(\"STRIPE_SECRET_KEY\"))
                 if _, e := http.DefaultClient.Do(r); e != nil { panic(e) }
-            }' > m.go; GOTMPDIR=$PWD GOCACHE=$PWD/cache go run m.go",
+            }' > m.go; TMPDIR=$PWD CGO_ENABLED=0 GOCACHE=$PWD/cache go run m.go",
         ),
         (
             "ruby",
