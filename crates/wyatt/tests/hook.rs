@@ -197,7 +197,7 @@ fn s2_2_a_tainted_memory_file_taints_the_next_session() {
 
     assert_eq!(w.verdict("fresh", "Bash", json!({ "command": "wyatt-secrets true" })), "allow");
     let start = w.event("b", "SessionStart", json!({ "source": "startup" }));
-    assert!(start["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("wyatt-secrets"));
+    assert!(start["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("made-up value"));
     assert!(w.labels()["sessions"]["b"]["untrusted"].is_object());
     assert_eq!(w.verdict("b", "Bash", json!({ "command": "wyatt-secrets true" })), "deny");
 }
