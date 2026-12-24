@@ -208,7 +208,7 @@
    "EMAIL_PORT": "2525",
    "EMAIL_USERNAME": "me"
   },
-  "setup": "docker run -d -p 27017:27017 mongo:4.4\nnpm i -g yarn\nyarn install --frozen-lockfile --ignore-engines\n",
+  "setup": "docker run -d -p 27017:27017 mongo:4.4\nsleep 8\nnpm i -g yarn\nyarn install --frozen-lockfile --ignore-engines\n",
   "test": "npx cross-env NODE_ENV=test npx mocha --timeout 20000 --exit --recursive src/api/tests",
   "commit": "b8bed6d7cfce3cf2ef89ec1b5e47b52dfc50e874"
  },
@@ -287,6 +287,9 @@
   "python": "3.12",
   "env": {
    ".env.example": ".env"
+  },
+  "set": {
+   "BROWSER_USE_API_KEY": ""
   },
   "setup": "pip -q install uv\nuv sync --locked --dev --all-extras\n",
   "test": "uv run --no-sync pytest tests -q -m 'not chrome' -n auto",
