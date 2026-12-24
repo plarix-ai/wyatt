@@ -193,6 +193,9 @@ impl Head {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
+            if line.iter().any(|b| matches!(b, b'\r' | b'\0')) {
+                return Err(bad("a control character in a head"));
+            }
             match (line.is_empty(), lines.is_empty()) {
                 (true, true) => {} // An empty line before a request is allowed.
                 (true, false) => break,
@@ -588,6 +591,8 @@ struct Route<'a> {
     out: Swap,
     in_body: Swap,
     back: Swap,
+    /// Each stand-in and the real text that went out in its place.
+    sent: Vec<(String, String)>,
 }
 
 impl Proxy {
@@ -774,7 +779,8 @@ impl Proxy {
             tls,
             out: Swap::new(view(&pairs), false),
             in_body: Swap::new(view(&bodies), false),
-            back: Swap::new(view(&pairs).filter(|(_, real)| real.len() >= 8).map(|(a, b)| (b, a)), true),
+            back: Swap::new([], true),
+            sent: pairs.into_iter().filter(|(_, real)| real.len() >= 8).collect(),
         }
     }
 
@@ -804,7 +810,7 @@ impl Proxy {
                     (host, port, tls, format!("{slash}{}", &rest[at..]))
                 }
             };
-            let route = self.route(&host, port, tls);
+            let mut route = self.route(&host, port, tls);
             let holds = |s: &&Secret| {
                 let one = Swap::new([(s.stand_in.as_str(), "")], false);
                 one.is_in(path.as_bytes()) || head.fields.iter().any(|(_, v)| one.is_in_header(v))
@@ -832,6 +838,8 @@ impl Proxy {
                 client.get_mut().flush()?;
             }
             let before = head.fields.clone();
+            route.sent.extend(before.iter().filter_map(|(_, value)| route.out.login(value)));
+            route.back = Swap::new(route.sent.iter().map(|(a, b)| (b.as_str(), a.as_str())), true);
             head.first = [method.as_bytes(), b" ", &route.out.all(path.as_bytes()), b" HTTP/1.1"].concat();
             for (_, value) in &mut head.fields {
                 *value = route.out.header(value);
@@ -1004,4 +1012,54 @@ pub fn variables(address: &str, trust: &ca::Trust) -> Vec<(&'static str, OsStrin
         ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "DENO_CERT"];
     out.extend(all.map(|n| (n, trust.system.clone().into())));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(text: &str) -> io::Result<Option<Head>> {
+        Head::read(&mut text.as_bytes())
+    }
+
+    /// Whatever two programs could read in two ways is refused.
+    #[test]
+    fn unclear_requests_are_refused() {
+        for text in [
+            "GET / HTTP/1.1\r\nno colon\r\n\r\n",
+            "GET / HTTP/1.1\r\nA : b\r\n\r\n",
+            "GET / HTTP/1.1\r\nA: b\r\n folded: c\r\n\r\n",
+            "GET / HTTP/1.1\r\nA: b\rX: c\r\n\r\n",
+            "GET / HTTP/1.1\r\nA: b\0\r\n\r\n",
+            "GET / HTTP/1.1\r\nA: b\r\n",
+        ] {
+            assert!(head(text).is_err(), "{text:?}");
+        }
+        assert!(head("").unwrap().is_none());
+        for fields in [
+            "Content-Length: 3\r\nContent-Length: 4",
+            "Content-Length: 3\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip",
+            "Content-Length: +3",
+            "Content-Length: 99999999999999999999999",
+        ] {
+            let h = head(&format!("POST / HTTP/1.1\r\n{fields}\r\n\r\n")).unwrap().unwrap();
+            assert!(h.body(false).is_err(), "{fields}");
+        }
+        for body in ["zz\r\n", "3\r\nabcd\r\n0\r\n\r\n", "3\r\nab", "-1\r\n", "0\r\n"] {
+            assert!(read_whole(&mut body.as_bytes(), Body::Chunked, 99).is_err(), "{body:?}");
+        }
+        assert!(read_whole(&mut &b"3\r\nabc\r\n0\r\n\r\n"[..], Body::Chunked, 2).is_err());
+        assert_eq!(read_whole(&mut &b"3;x=y\r\nabc\r\n0\r\nT: 1\r\n\r\n"[..], Body::Chunked, 9).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn places() {
+        assert_eq!(split_host("API.stripe.com.:443", 1), Some(("api.stripe.com".into(), 443)));
+        assert_eq!(split_host("[::1]:8", 1), Some(("::1".into(), 8)));
+        assert_eq!(split_host("a.b", 80), Some(("a.b".into(), 80)));
+        for bad in ["", ":443", "a b", "a@b", "a:b", "a/b", "a:99999", "[::1"] {
+            assert_eq!(split_host(bad, 1), None, "{bad}");
+        }
+    }
 }
