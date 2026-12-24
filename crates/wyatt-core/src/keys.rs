@@ -56,6 +56,34 @@ impl From<Rule> for Written {
 
 pub type Rules = BTreeMap<String, Rule>;
 
+/// The protocol of a server, as far as it matters for a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Speaks {
+    Postgres,
+    Redis,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Server {
+    pub host: String,
+    pub port: u16,
+    pub speaks: Speaks,
+    /// The program asked for a check of the server's certificate.
+    pub strict: bool,
+}
+
+impl Server {
+    fn new(host: String, port: Option<u16>, speaks: Speaks, strict: bool) -> Server {
+        let usual = match speaks {
+            Speaks::Postgres => 5432,
+            Speaks::Redis => 6379,
+            Speaks::Other => 0,
+        };
+        Server { host, port: port.unwrap_or(usual), speaks, strict }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Use {
     /// Not a secret.
@@ -69,7 +97,7 @@ pub enum Use {
     /// secret that signs sessions.
     Stays,
     /// Hidden; opens this server, which does not speak HTTP.
-    Login(String),
+    Login(Server),
     /// Hidden; signs requests on this computer, so nothing can be swapped.
     Signs,
     /// Hidden; nobody knows yet where it belongs.
@@ -256,6 +284,7 @@ struct Url {
     user: Range<usize>,
     password: Option<Range<usize>>,
     host: String,
+    port: Option<u16>,
     /// Path and query.
     rest: Range<usize>,
 }
@@ -290,6 +319,7 @@ fn url(value: &str) -> Option<Url> {
         http: ["http", "https", "ws", "wss", "libsql"].iter().any(|s| scheme.eq_ignore_ascii_case(s)),
         user: login.start..colon.unwrap_or(login.end),
         password: colon.map(|c| c + 1..login.end),
+        port: place.rsplit(':').next().and_then(|p| p.parse().ok()),
         host: host.to_ascii_lowercase(),
         rest: start + end..value.len(),
     })
@@ -325,8 +355,9 @@ fn tokens_in(value: &str, rest: Range<usize>, whole_name: &str) -> Vec<Range<usi
 }
 
 /// The password in `host=x password=y` or `Server=x;Password=y`, and the host.
-fn pairs(value: &str) -> Option<(Range<usize>, String)> {
+fn pairs(value: &str) -> Option<(Range<usize>, Server)> {
     let (mut password, mut host, mut at) = (None, String::new(), 0);
+    let (mut port, mut speaks) = (None, Speaks::Other);
     for piece in value.split_inclusive([';', ' ']) {
         if let Some((name, v)) = piece.trim_end_matches([';', ' ']).split_once('=') {
             let name = name.trim().to_ascii_lowercase();
@@ -334,12 +365,20 @@ fn pairs(value: &str) -> Option<(Range<usize>, String)> {
                 let from = at + piece.find('=').unwrap_or(0) + 1;
                 password = Some(from..from + v.len());
             } else if matches!(name.as_str(), "host" | "server" | "data source" | "hostaddr") {
-                host = v.trim_start_matches("tcp:").split([',', ':']).next().unwrap_or("").to_ascii_lowercase();
+                let mut place = v.trim_start_matches("tcp:").split([',', ':']);
+                host = place.next().unwrap_or("").to_ascii_lowercase();
+                port = port.or(place.next().and_then(|p| p.parse().ok()));
+                if name.starts_with("host") {
+                    speaks = Speaks::Postgres;
+                }
+            } else if name == "port" {
+                port = v.parse().ok();
             }
         }
         at += piece.len();
     }
-    Some((password?, host))
+    let strict = value.to_ascii_lowercase().replace(' ', "").contains("sslmode=verify");
+    Some((password?, Server::new(host, port, speaks, strict)))
 }
 
 struct Sorter<'a> {
@@ -349,7 +388,11 @@ struct Sorter<'a> {
 }
 
 fn upper(name: &str) -> String {
-    let n = name.to_ascii_uppercase().replace(['-', '.'], "_");
+    let mut n = name.to_ascii_uppercase().replace(['-', '.'], "_");
+    // The names Postgres programs read by themselves.
+    if matches!(n.as_str(), "PGHOST" | "PGPORT" | "PGPASSWORD" | "PGSSLMODE") {
+        n.insert(2, '_');
+    }
     match PUBLIC_NAMES.iter().find_map(|p| n.strip_prefix(p)) {
         Some(rest) => rest.to_string(),
         None => n,
@@ -387,6 +430,36 @@ impl Sorter<'_> {
         best.map(|(_, host)| host)
     }
 
+    /// The server a password alone belongs to, by the variables around it.
+    fn server(&self, name: &str, host: String) -> Server {
+        let first = name.split('_').next().unwrap_or(name);
+        let around = |ends: &[&str]| {
+            let mut entries = self.file.entries.iter().filter(|e| !e.comment);
+            let entry = entries.find(|e| {
+                let n = upper(&e.name);
+                n.split('_').next() == Some(first) && ends.contains(&n.rsplit('_').next().unwrap_or(""))
+            });
+            entry.map(|e| self.text[e.value.clone()].to_ascii_lowercase())
+        };
+        let port: Option<u16> = around(&["PORT"]).and_then(|p| p.parse().ok());
+        let kind = around(&["CONNECTION", "TYPE", "DRIVER", "CLIENT", "DIALECT", "ENGINE"]).unwrap_or_default();
+        let speaks = if any(name, &["REDIS", "VALKEY"]) {
+            Speaks::Redis
+        } else if any(name, &["POSTGRES", "POSTGRESQL", "PG", "PGPASSWORD"])
+            || kind.contains("postgres")
+            || kind.starts_with("pg")
+        {
+            Speaks::Postgres
+        } else {
+            match port {
+                Some(5432 | 6543) => Speaks::Postgres,
+                _ => Speaks::Other,
+            }
+        };
+        let strict = around(&["SSLMODE"]).is_some_and(|m| m.starts_with("verify"));
+        Server::new(host, port, speaks, strict)
+    }
+
     /// Whether the text itself is a known kind of secret.
     fn is_known_secret(&self, value: &str) -> bool {
         if PUBLIC_STARTS.iter().any(|p| value.starts_with(p)) {
@@ -409,8 +482,8 @@ impl Sorter<'_> {
         if let Some(u) = url(value) {
             return self.sort_url(&n, value, &u);
         }
-        if let Some((hidden, host)) = pairs(value) {
-            return if is_local(&host) { (Use::Here, Vec::new()) } else { (Use::Login(host), vec![hidden]) };
+        if let Some((hidden, server)) = pairs(value) {
+            return if is_local(&server.host) { (Use::Here, Vec::new()) } else { (Use::Login(server), vec![hidden]) };
         }
         if value.contains("-----BEGIN ") && value.contains("PRIVATE KEY") {
             return (Use::Signs, whole);
@@ -445,7 +518,14 @@ impl Sorter<'_> {
             return (Use::Here, Vec::new());
         }
         if !u.http {
-            return (Use::Login(u.host.clone()), hidden);
+            let scheme = value.split([':', '+']).next().unwrap_or("").to_ascii_lowercase();
+            let speaks = match scheme.as_str() {
+                "postgres" | "postgresql" => Speaks::Postgres,
+                "redis" | "rediss" | "valkey" | "valkeys" => Speaks::Redis,
+                _ => Speaks::Other,
+            };
+            let strict = value[u.rest.clone()].contains("sslmode=verify");
+            return (Use::Login(Server::new(u.host.clone(), u.port, speaks, strict)), hidden);
         }
         (Use::Sites { service: None, hosts: vec![u.host.clone()], body: false }, hidden)
     }
@@ -463,7 +543,7 @@ impl Sorter<'_> {
         }
         if password && any(n, SERVERS) {
             return match neighbour {
-                Some(host) if !is_local(&host) => Use::Login(host),
+                Some(host) if !is_local(&host) => Use::Login(self.server(n, host)),
                 _ => Use::Here,
             };
         }
@@ -499,6 +579,8 @@ pub fn sort(text: &str, file: &EnvFile, rules: &Rules, dlp: &Dlp) -> Vec<Key> {
                     hidden.push(0..value.len());
                 }
                 used = match rule {
+                    // The login a person opened, such as one of production.
+                    Rule::Sites(hosts) if matches!(&used, Use::Login(s) if hosts.contains(&s.host)) => used,
                     Rule::Sites(hosts) => Use::Sites { service: None, hosts: hosts.clone(), body: true },
                     _ => Use::Stays,
                 };
@@ -606,14 +688,26 @@ mod tests {
         ] {
             assert_eq!(one(line), (Use::Here, String::new()), "{line}");
         }
-        let far = |h: &str| Use::Login(h.into());
+        let far = |h: &str, port, speaks| Use::Login(Server { host: h.into(), port, speaks, strict: false });
         let neon = "DATABASE_URL=\"postgresql://me:npg_a1B2@ep-x.eu.aws.neon.tech/db?sslmode=require\"";
-        assert_eq!(one(neon), (far("ep-x.eu.aws.neon.tech"), "npg_a1B2".into()));
+        assert_eq!(one(neon), (far("ep-x.eu.aws.neon.tech", 5432, Speaks::Postgres), "npg_a1B2".into()));
         assert_eq!(one("M=mongodb+srv://u:p%40ss@c0.ab.mongodb.net/x").1, "p%40ss");
-        assert_eq!(one("D=postgres://u:pa/ss@h.example.com/x"), (far("h.example.com"), "pa/ss".into()));
+        let odd = "D=postgresql+asyncpg://u:pa/ss@h.example.com:6543/x";
+        assert_eq!(one(odd), (far("h.example.com", 6543, Speaks::Postgres), "pa/ss".into()));
+        let redis = "R=rediss://default:abc123@eu1.upstash.io:6380";
+        assert_eq!(one(redis).0, far("eu1.upstash.io", 6380, Speaks::Redis));
         assert_eq!(one("D=Server=tcp:x.example.net,1433;Password=Abc123;").1, "Abc123");
-        let split = "DB_PASSWORD=abc123\nDB_HOST=db.example.com\n";
-        assert_eq!(all(split, &Rules::new())[0].1, far("db.example.com"));
+        let libpq = "D=host=h.example.com port=5433 password=abc123 sslmode=verify-full";
+        let Use::Login(server) = one(libpq).0 else { panic!() };
+        assert_eq!((server.port, server.strict, server.speaks), (5433, true, Speaks::Postgres));
+        for (split, port, speaks) in [
+            ("DB_PASSWORD=abc123\nDB_HOST=db.example.com\nDB_PORT=6543\n", 6543, Speaks::Postgres),
+            ("DB_PASSWORD=abc123\nDB_HOST=db.example.com\nDB_CONNECTION=pgsql\n", 5432, Speaks::Postgres),
+            ("REDIS_PASSWORD=abc123\nREDIS_HOST=db.example.com\n", 6379, Speaks::Redis),
+            ("PGPASSWORD=abc123\nPGHOST=db.example.com\n", 5432, Speaks::Postgres),
+        ] {
+            assert_eq!(all(split, &Rules::new())[0].1, far("db.example.com", port, speaks), "{split}");
+        }
     }
 
     #[test]

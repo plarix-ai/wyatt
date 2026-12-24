@@ -103,9 +103,13 @@ fn basic(value: &[u8]) -> Option<Vec<u8>> {
     if scheme.eq_ignore_ascii_case(b"basic ") { decode(rest.trim_ascii()) } else { None }
 }
 
-/// Base64 in the standard alphabet.
+/// Base64 in the standard alphabet, with padding.
 pub fn encode(data: &[u8]) -> String {
-    base64(data, b"+/")
+    let mut out = base64(data, b"+/");
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
 }
 
 /// Base64 in the standard or the URL alphabet, with or without padding.
@@ -182,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_login_is_swapped_inside_its_base64() {
-        let header = |t: &str| format!("Basic {}", base64(t.as_bytes(), b"+/")).into_bytes();
+        let header = |t: &str| format!("Basic {}", encode(t.as_bytes())).into_bytes();
         assert_eq!(swap().header(&header("me:fake/one+1")), header("me:real/two+2"));
         assert_eq!(swap().header(&header("me:other")), header("me:other"));
         assert!(swap().is_in_header(&header("fake/one+1:")) && !swap().is_in_header(b"Basic !!"));
