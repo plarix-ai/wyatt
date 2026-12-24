@@ -136,6 +136,13 @@ pub fn run(mut spec: Spec, state: &Path, keep_env: &[String], command: &[OsStrin
     }
     c.envs(git);
     c.envs(keys);
+    // Chrome does not start without a settings folder that it can write, and
+    // the one in the home folder is read-only here.
+    if std::env::var_os("CHROME_CONFIG_HOME").is_none() {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        c.env("CHROME_CONFIG_HOME", std::env::temp_dir().join(format!("wyatt-chrome-{uid}")));
+    }
     // After the sweep above: this one is meant for the command.
     if let Some(token) = token {
         c.env("GH_TOKEN", token);
