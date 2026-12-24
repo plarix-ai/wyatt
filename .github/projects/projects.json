@@ -240,6 +240,10 @@
  },
  {
   "name": "xtekky/gpt4free",
+  "write": [
+   "~/.g4f",
+   "~/g4f-dir-test"
+  ],
   "python": "3.12",
   "env": {
    "example.env": ".env"
@@ -280,6 +284,9 @@
  },
  {
   "name": "browser-use/browser-use",
+  "write": [
+   "~/.config/browser-harness"
+  ],
   "python": "3.12",
   "env": {
    ".env.example": ".env"
