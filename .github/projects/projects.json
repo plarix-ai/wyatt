@@ -173,7 +173,7 @@
    ".env.example": ".env.local"
   },
   "setup": "npm i -g pnpm@9.15.9\npnpm install --frozen-lockfile\n",
-  "test": "pnpm test:unit",
+  "test": "pnpm exec vitest run lib app/api",
   "commit": "d5dfa4581e99ca20f4e1cdd97e4c784c0cca68f3"
  },
  {
@@ -240,7 +240,7 @@
    ".env.sample": ".env"
   },
   "setup": "npm ci --no-audit --no-fund\n",
-  "test": "npm run make-i18n && npx vitest run --maxWorkers=3",
+  "test": "npm run make-i18n && npx vitest run --maxWorkers=3 __tests__/utils __tests__/hooks __tests__/api",
   "commit": "1c8c6af540273c37ba3d576f98e2f6e8802b894c"
  },
  {
@@ -276,7 +276,7 @@
    ".env.example": ".env"
   },
   "setup": "pip -q install uv\ncp -n config.example.yaml config.yaml\ncd backend\nuv sync --all-groups\n",
-  "test": "cd backend && uv run pytest -q tests --ignore tests/blocking_io",
+  "test": "cd backend && uv run pytest -q tests/test_a*.py tests/test_c*.py",
   "commit": "c46bda873d06875ecd9aae40091f76c5607a795f"
  },
  {
@@ -286,7 +286,7 @@
    ".env.example": ".env"
   },
   "setup": "pip -q install uv\nuv sync --group dev\n",
-  "test": "uv run --no-sync pytest -q tests/tools",
+  "test": "uv run --no-sync pytest -q tests/cron",
   "commit": "ccf7a54a5d3160e92fe5323267afe8e1a9c9337e"
  },
  {

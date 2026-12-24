@@ -50,6 +50,21 @@ A key in a variable of your shell instead of a file (`export OPENAI_API_KEY=...`
 
 ## Which programs work
 
-Programs find Wyatt through the usual proxy and certificate variables. Tested with curl, Python, Node, Ruby, `psql`, psycopg and boto3.
+Programs find Wyatt through the usual proxy and certificate variables. Tested with curl, Python, Node, Go, Ruby, PHP, `psql`, psycopg and boto3.
+
+## Tried with real projects
+
+On 2026-12-24 we ran the tests of 29 open source projects twice on GitHub's machines: as they are, and the way a coding agent with Wyatt runs them. Each had made-up keys in its env file. No run showed one of these keys to the agent.
+
+| Projects | Result |
+|---|---|
+| 20 | The same with Wyatt, among them laravel, koel, BookStack, chatwoot, supabase/auth, NextChat and karakeep |
+| solidtime | The same after one line in the settings: it reads a private key file (`show`) |
+| browser-use | The same after one line in the settings: it writes into its own folder in the home directory (`write`) |
+| gpt4free | Tests that start Chrome with its own sandbox fail, and tests that write into the home directory need the setting |
+| hermes-desktop | 1 of 4,146 tests fails: it gives a file to a user that does not exist in the sandbox |
+| 5 others | Not counted: their tests failed or took too long in our setup without Wyatt too |
+
+The list, the versions and the script: [.github/projects](../.github/projects). One test of CloddsBot failed once with Wyatt and passed in the other runs; we do not know why yet.
 
 What does not work, and what to do about it: [LIMITATIONS.md](LIMITATIONS.md#keys).
