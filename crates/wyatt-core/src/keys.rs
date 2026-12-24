@@ -545,19 +545,62 @@ impl Sorter<'_> {
         if bare || (value.contains("-----BEGIN ") && value.contains("PRIVATE KEY")) {
             return (Use::Signs(Vec::new()), whole);
         }
+        let list = if password { None } else { self.list(value) };
         let known = self.is_known_secret(value);
         if !known {
             let all = name.to_ascii_uppercase();
             let public = PUBLIC_NAMES.iter().any(|p| all.starts_with(p)) || any(&n, PUBLIC_WORDS);
             let public = public || PUBLIC_STARTS.iter().any(|p| value.starts_with(p));
-            let setting = SETTING_ENDS.contains(&n.rsplit('_').next().unwrap_or(""));
-            let named = is_secret_name(&n) || password || (n.ends_with("KEY") && value.len() >= 8);
+            let end = n.rsplit('_').next().unwrap_or("");
+            let one = if list.is_some() { end.strip_suffix('S').unwrap_or(end) } else { end };
+            let setting = SETTING_ENDS.contains(&end) || SETTING_ENDS.contains(&one);
+            let named = is_secret_name(&n) || password || (n.ends_with("KEY") && value.len() >= 8) || list.is_some();
             if public || setting || !(named || is_token(value)) || (value.len() < 6 && !password) {
                 return plain;
             }
         }
         let used = self.sort_secret(&n, value, password);
-        if used.is_hidden() { (used, whole) } else { (used, Vec::new()) }
+        if used.is_hidden() { (used, list.unwrap_or(whole)) } else { (used, Vec::new()) }
+    }
+
+    /// The keys in a list, each by itself: `a,b`, `id:a,id:b` or the same as
+    /// JSON. An app takes the list apart and sends one of them, or checks that a
+    /// key with a name of its own is in it. `None` if this is no list of keys.
+    fn list(&self, value: &str) -> Option<Vec<Range<usize>>> {
+        let trim = |r: Range<usize>| {
+            let text = value[r.clone()].trim_matches(|c: char| c.is_whitespace() || "[]{}\"'\\".contains(c));
+            let from = r.start + value[r].find(text).unwrap_or(0);
+            from..from + text.len()
+        };
+        let twice = |key: &str| self.file.entries.iter().any(|e| !e.comment && self.text[e.value.clone()] == *key);
+        // One byte each, which `at` counts on.
+        let ends = |c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '|');
+        let many = value.contains(ends);
+        // `Bearer <key>`, or a command line with a key in it.
+        let words = !value.contains([',', ';', '|']);
+        let json = value.starts_with(['[', '{']);
+        let (mut keys, mut sure, mut at) = (Vec::new(), false, 0);
+        for item in value.split(ends) {
+            let mut part = trim(at..at + item.len());
+            at += item.len() + 1;
+            let mut secret = !words && value[part.clone()].len() >= 8;
+            if let Some((id, _)) = value[part.clone()].split_once(':') {
+                let key = trim(part.start + id.len() + 1..part.end);
+                let token = !is_token(id) && is_token(&value[key.clone()]);
+                sure |= token && twice(&value[key.clone()]);
+                if json || (token && (many || sure)) {
+                    // `"alg":"RS256"` next to a key: the app needs it as it is.
+                    secret = is_secret_name(id.trim_end_matches(['"', '\\'])) && !key.is_empty();
+                    part = key;
+                }
+            }
+            let token = is_token(&value[part.clone()]);
+            sure |= many && token;
+            if token || secret {
+                keys.push(part);
+            }
+        }
+        sure.then_some(keys)
     }
 
     fn sort_url(&self, n: &str, value: &str, u: &Url) -> (Use, Vec<Range<usize>>) {
@@ -669,7 +712,7 @@ pub fn sort(text: &str, file: &EnvFile, rules: &Rules, dlp: &Dlp) -> Vec<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envfile::parse;
+    use crate::envfile::{Entry, parse};
 
     /// Made up. In two parts, so that nobody's scanner takes it for a real one.
     const LIVE: &str = concat!("sk_", "live_aB3dE6gH9jK2mN5pQ8sT1vW4");
@@ -753,6 +796,69 @@ mod tests {
     fn a_private_key_without_its_frame_signs_too() {
         let line = format!("SAML_PRIVATE_KEY=MII{}", "aB3dE6gH9jK2mN5pQ8sT".repeat(20));
         assert_eq!(one(&line).0, Use::Signs(Vec::new()));
+    }
+
+    #[test]
+    fn each_key_of_a_list_stands_for_itself() {
+        let (a, b) = ("aB3dE6gH9jK2mN5pQ8sT", "Zy9Xw8Vu7Ts6Rq5Po4Nm");
+        let hidden = |line: &str| {
+            let (_, used, hidden) = all(line, &Rules::new()).pop().unwrap();
+            assert!(used.is_hidden(), "{line}: {used:?}");
+            hidden
+        };
+        let both = format!("{a}|{b}");
+        for line in [
+            format!("DECRYPTION_KEYS={a},{b}"),
+            format!("GEMINI_API_KEYS={a}, {b}"),
+            format!("DECRYPTION_KEYS='{a};{b}'"),
+            format!("DECRYPTION_KEYS='{a} {b}'"),
+            format!("DECRYPTION_KEYS='ключ:{a},\u{3000}\u{a0}{b}\u{3000}'"),
+            format!("DECRYPTION_KEYS=abc:{a},old:{b}"),
+            format!(r#"DECRYPTION_KEYS='["{a}","{b}"]'"#),
+            format!(r#"DECRYPTION_KEYS='{{"abc":"{a}","old":"{b}"}}'"#),
+        ] {
+            assert_eq!(hidden(&line), both, "{line}");
+        }
+        assert_eq!(hidden(&format!("ENCRYPTION_KEY={a}\nDECRYPTION_KEYS=abc:{a}")), a);
+        assert_eq!(hidden(&format!(r#"JWT_KEYS='[{{"kty":"oct","alg":"RSA-OAEP-256","k":"{a}"}}]'"#)), a);
+        assert_eq!(hidden(&format!(r#"LOGIN_JSON='{{"id":"{a}","password":"hunter2"}}'"#)), format!("{a}|hunter2"));
+        assert_eq!(hidden(&format!("UPSTREAM='Bearer {a}'")), a);
+        assert_eq!(hidden(&format!("START='node server.js --id {a}'")), a);
+        // A password may hold anything, also a comma.
+        assert_eq!(hidden(&format!("SMTP_PASSWORD={a},x")), format!("{a},x"));
+        assert_eq!(hidden(&format!("TELEGRAM_TOKEN=123456789:{a}")), format!("123456789:{a}"));
+        for line in [
+            "MODELS=gpt-4o-mini-2024-07-18,claude-sonnet-5-5-20260101",
+            "HOSTS=api.example.com,example.org",
+            "HI='Hello wide world'",
+        ] {
+            assert_eq!(one(line).0, Use::Plain, "{line}");
+        }
+    }
+
+    #[test]
+    fn any_list_can_be_taken_apart() {
+        let parts =
+            ["aB3dE6gH9jK2mN5pQ8sT", "id", ":", ",", ";", " ", "\"", "[", "}", "\\", "\u{3000}", "é", "password", "="];
+        let (dlp, mut n) = (dlp(), 7u64);
+        for _ in 0..20_000 {
+            let mut value = String::new();
+            for _ in 0..12 {
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                value.push_str(parts[(n >> 33) as usize % parts.len()]);
+            }
+            let file = EnvFile {
+                entries: vec![Entry { name: "KEYS".into(), value: 0..value.len(), comment: false }],
+                rest: Vec::new(),
+            };
+            for key in sort(&value, &file, &Rules::new(), &dlp) {
+                let mut end = 0;
+                for r in key.hidden {
+                    assert!(r.start >= end && !value[r.clone()].is_empty(), "{value}");
+                    end = r.end;
+                }
+            }
+        }
     }
 
     /// Found in the example files of real projects, where these were shown.
