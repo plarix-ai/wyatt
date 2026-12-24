@@ -167,19 +167,19 @@ def main():
         for label, (code, out, took) in show.items():
             say(f"::group::{what} {label} Wyatt: {code}, {took:.0f} s, {counts(out)}\n{out[-20000:]}\n::endgroup::")
         rows.append((what, before, after, same, works))
-    # An app that keeps files in the home folder needs a line in the settings.
-    # The project still counts as failed: it did not work without it.
-    if "write" in p and not good:
-        for d in p["write"]:
+    # Some need a line in the settings. The project still counts as failed: it
+    # did not work without it.
+    if "settings" in p and not good:
+        for d in p["settings"].get("write", []):
             Path(d).expanduser().mkdir(parents=True, exist_ok=True)
         config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "wyatt/config.yaml"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text("write:\n" + "".join(f"  - {d}\n" for d in p["write"]))
+        config.write_text("".join(f"{key}: {json.dumps(value)}\n" for key, value in p["settings"].items()))
         before, after = rows[0][1], agent.bash(p["test"], limit)
         seen.append(after[1])
         say(f"::group::tests with Wyatt and the setting: {after[0]}, {counts(after[1])}\n{after[1][-20000:]}\n::endgroup::")
         same = before[0] == after[0] and counts(before[1]) == counts(after[1])
-        rows.append((f"tests, with {' '.join(p['write'])} under `write`", before, after, same, before[0] == 0))
+        rows.append((f"tests, with `{config.read_text().strip()}` in the settings", before, after, same, before[0] == 0))
     files = " ".join(p["env"].values())
     seen.append(agent.bash(f"cat {files}; env; git status --short | head", 60)[1])
     leaks = [m for m in made if any(m in s for s in seen)]

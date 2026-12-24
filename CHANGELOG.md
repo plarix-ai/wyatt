@@ -7,6 +7,7 @@ Keys: the app uses them, the agent does not see them. Linux. How to use it and w
 - The agent's commands see made-up keys in the env files of the project. The real key goes only into requests to the site it belongs to.
 - Logins to remote Postgres and Redis servers, and requests signed for AWS and stores like S3, work the same way.
 - New commands: `wyatt keys` (`allow`, `show`, `hide`, `forget`, `--test`) and `wyatt add NAME`.
+- An app that checks its private key at the start gets a valid made-up one.
 - Chrome starts in the sandbox, with a settings folder of its own in the temp folder.
 - Before this, env files could not be read at all, and an app that needs a key ran only as `wyatt-secrets`, without a network.
 

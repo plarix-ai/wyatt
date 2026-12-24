@@ -78,7 +78,9 @@ fn fate(key: &Key, production: bool, ruled: bool) -> String {
             format!("hidden, Wyatt signs requests to {} with it", hosts_of(hosts))
         }
         Use::Signs(_) => {
-            format!("hidden, so an app that signs with it may stop. If the agent may have it: wyatt keys show {name}")
+            format!(
+                "hidden, the app signs with a made-up one, which others refuse. If the agent may have it: wyatt keys show {name}"
+            )
         }
         Use::Unknown => "hidden, Wyatt asks you once a program wants to send it".into(),
     }

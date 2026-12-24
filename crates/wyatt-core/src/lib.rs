@@ -14,6 +14,7 @@ pub mod keys;
 pub mod labels;
 pub mod net;
 pub mod policy;
+pub mod private_key;
 pub mod sites;
 pub mod standin;
 pub mod swap;

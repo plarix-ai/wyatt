@@ -91,6 +91,11 @@
  },
  {
   "name": "solidtime-io/solidtime",
+  "settings": {
+   "show": [
+    "storage/oauth-private.key"
+   ]
+  },
   "php": "8.3",
   "env": {
    ".env.ci": ".env"
@@ -240,10 +245,12 @@
  },
  {
   "name": "xtekky/gpt4free",
-  "write": [
-   "~/.g4f",
-   "~/g4f-dir-test"
-  ],
+  "settings": {
+   "write": [
+    "~/.g4f",
+    "~/g4f-dir-test"
+   ]
+  },
   "python": "3.12",
   "env": {
    "example.env": ".env"
@@ -284,9 +291,11 @@
  },
  {
   "name": "browser-use/browser-use",
-  "write": [
-   "~/.config/browser-harness"
-  ],
+  "settings": {
+   "write": [
+    "~/.config/browser-harness"
+   ]
+  },
   "python": "3.12",
   "env": {
    ".env.example": ".env"
