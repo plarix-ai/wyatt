@@ -142,7 +142,7 @@ jobs:
         with:
           distribution: Ubuntu-24.04
           wsl-version: 2
-          additional-packages: curl git python3 ruby nodejs openssh-client file cargo
+          additional-packages: curl git python3 ruby nodejs openssh-client file cargo npm
       - name: The same tests as on Linux
         run: |
           uname -r; cat /sys/kernel/security/lsm || true
