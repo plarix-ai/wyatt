@@ -157,6 +157,11 @@ def main():
         if what == "starts":
             same = "answer 000" not in after[1] and "older app" not in before[1] + after[1] and before[1].split("\n")[0] == after[1].split("\n")[0]
         works = before[0] == 0 and "answer 000" not in before[1]
+        if works and not same and before[2] < 60:
+            # Do the tests fail now and then by themselves?
+            again = [run(command, here, limit)[0] for _ in range(10)]
+            say(f"{what}: ten more times without Wyatt, it failed {sum(c != 0 for c in again)} times")
+            works = not any(again)
         good = good and same and works
         show = {"without": before, "with": after}
         for label, (code, out, took) in show.items():
