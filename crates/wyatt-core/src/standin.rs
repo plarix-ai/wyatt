@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 /// What says who issued a key and which kind it is. This part stays.
 const PREFIXES: &[&str] = &[
+    // Laravel: how to read the rest.
+    "base64:",
     "sk_test_",
     "sk_live_",
     "rk_test_",
@@ -226,6 +228,7 @@ mod tests {
             ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_wyatt"),
             ("sk-ant-api03-Abcdefghijklmnopqrstuvwxyz0123", "sk-ant-api03-wyatt"),
             ("AKIAIOSFODNN7EXAMPLE", "AKIA"),
+            ("base64:q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA=", "base64:wyatt"),
             ("AIzaSyA1234567890abcdefghijklmnopqrstuvw", "AIza"),
         ] {
             let got = s(v);
